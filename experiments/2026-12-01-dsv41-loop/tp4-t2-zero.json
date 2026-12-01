@@ -1,0 +1,14 @@
+{
+  "notes": "dsv41-loop Gate-0 verification at tp4-ring: R5-A@300 at T=2 with DSV41_LOOP_ZERO=1 (zeroed gates + LoRA-B, per-pass SWA active; must match T=1 bit-for-bit)",
+  "extends": {
+    "config": "experiments/2026-12-01-dsv41-loop/tp4.json"
+  },
+  "set": {
+    "environment": {
+      "DSV41_LOOP_DIR": "/cache/loop-adapters/r5a-000300",
+      "DSV41_LOOP_DEPTH": "2",
+      "DSV41_LOOP_ZERO": "1",
+      "DSV41_LOOP_CD_OMEGA": "0.0"
+    }
+  }
+}

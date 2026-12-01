@@ -67,6 +67,12 @@ from spark_ds41.model.ced import ced_decoder_start, gather_rows, gather_sp_rows,
 from spark_ds41.model.engram import Engram, EngramLayout, NgramHashState
 from spark_ds41.engram_rows import host_hash
 from spark_ds41.model.glp import glp_steering
+from spark_ds41.model.loop import (
+    entry_apply,
+    loop_cd,
+    loop_state,
+    set_layer_loop_state,
+)
 
 if typing.TYPE_CHECKING:
     pass
@@ -108,6 +114,10 @@ class DeepseekV4DecoderLayer(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
         engram_layout: EngramLayout | None = None,
+        *,
+        num_loop_passes: int = 1,
+        has_wo_lora: bool = False,
+        has_shared_expert_lora: bool = False,
     ):
         super().__init__()
 
@@ -127,11 +137,16 @@ class DeepseekV4DecoderLayer(nn.Module):
                 )
 
         self.rms_norm_eps = config.rms_norm_eps
+        attn_kwargs: dict[str, typing.Any] = {}
+        if num_loop_passes != 1 or has_wo_lora:
+            attn_kwargs["num_loop_passes"] = num_loop_passes
+            attn_kwargs["has_wo_lora"] = has_wo_lora
         self.attn = _select_dsv4_attn_cls(vllm_config)(
             vllm_config,
             prefix=f"{prefix}.attn",
             topk_indices_buffer=topk_indices_buffer,
             aux_stream_list=aux_stream_list,
+            **attn_kwargs,
         )
         if config.scoring_func != "sqrtsoftplus" or not config.norm_topk_prob:
             raise ValueError("V4.1 requires normalized sqrtsoftplus routing")
@@ -173,7 +188,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         if shared is not None:
             shared_width = shared.gate_up_proj.output_size_per_partition // 2
             shared_mxfp8 = (
-                shared_width % 32 == 0
+                not has_shared_expert_lora
+                and shared_width % 32 == 0
                 and kernels.is_native_linear_method(shared.down_proj.quant_method)
             )
             shared.act_fn = kernels.shared_expert_activation(
@@ -418,6 +434,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         if (
             ced_indices is None
             and sp_rows is None
+            and not getattr(self.attn, "_dsv41_lora_active", False)
             and isinstance(self.attn, DeepseekV4Attention)
             and self.attn.compressor is None
             and self.attn.indexer is None
@@ -681,19 +698,41 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self.embed_tokens = PPMissingLayer()
 
         self.engram_layout = EngramLayout.from_config(config)
+        self.loop = loop_state()
+
+        def _make_decoder_layer(layer_prefix: str) -> DeepseekV4DecoderLayer:
+            loop_kwargs: dict[str, typing.Any] = {}
+            if self.loop is not None:
+                lid = extract_layer_index(layer_prefix)
+                loop_kwargs["num_loop_passes"] = self.loop.num_passes_for_layer(lid)
+                loop_kwargs["has_wo_lora"] = self.loop.has_wo_lora(lid)
+                loop_kwargs["has_shared_expert_lora"] = (
+                    self.loop.has_shared_expert_lora(lid)
+                )
+            return DeepseekV4DecoderLayer(
+                vllm_config,
+                prefix=layer_prefix,
+                topk_indices_buffer=self.topk_indices_buffer,
+                aux_stream_list=aux_stream_list,
+                engram_layout=self.engram_layout,
+                **loop_kwargs,
+            )
 
         self._l2pf_ready = False
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
-            lambda prefix: DeepseekV4DecoderLayer(
-                vllm_config,
-                prefix=prefix,
-                topk_indices_buffer=self.topk_indices_buffer,
-                aux_stream_list=aux_stream_list,
-                engram_layout=self.engram_layout,
-            ),
+            _make_decoder_layer,
             prefix=f"{prefix}.layers",
         )
+        if self.loop is not None:
+            self.loop.validate_model_geometry(
+                num_layers=config.num_hidden_layers,
+                hidden_size=config.hidden_size,
+                hc_mult=config.hc_mult,
+                start_layer=self.start_layer,
+                end_layer=self.end_layer,
+                layers=self.layers,
+            )
         # SP results stay unreduced for mHC to add (see sp_prefill).
         self.prefill_sp_unreduced = (
             bool(self.prefill_sp_min_rows) and sp_prefill.unreduced_enabled()
@@ -993,6 +1032,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         layers = list(islice(self.layers, self.start_layer, self.end_layer))
         self._l2pf_ready = build_l2_prefetch_plans(layers, self.start_layer)
 
+    def bind_loop_weights(self) -> None:
+        loop = getattr(self, "loop", None)
+        if loop is not None:
+            loop.bind_weights(self)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1132,85 +1176,199 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 getattr(first_layer, "mhc", None), "supports_async_sinkhorn", False
             )
         )
-        with kernels.async_sinkhorn(use_async_sinkhorn):
-            for idx, layer in enumerate(
-                islice(self.layers, self.start_layer, self.end_layer),
-                start=self.start_layer,
+        loop = getattr(self, "loop", None)
+        layer = None
+
+        def _step_layer(
+            idx: int,
+            cur_layer: nn.Module,
+            *,
+            capture_aux: bool = True,
+            allow_glp: bool = True,
+            boundary_stop_next: bool = False,
+        ) -> tuple[bool, typing.Any]:
+            nonlocal sp, positions, input_ids, steer_rows, decoder_compacted
+            nonlocal hidden_states, residual, post_mix, res_mix, pre_mix
+            nonlocal pending_aux_out, final_aux_recon
+
+            boundary_indices = ced_indices if idx == self.ced_decoder_start else None
+            boundary_encoder_only = boundary_indices is not None and encoder_only
+            if (
+                sp is not None
+                and boundary_indices is not None
+                and not boundary_encoder_only
+                and not cur_layer.attn.ced_sp_saves_bytes(
+                    sp, boundary_indices.numel(), cur_layer.hc_mult
+                )
             ):
-                boundary_indices = ced_indices if idx == self.ced_decoder_start else None
-                boundary_encoder_only = boundary_indices is not None and encoder_only
-                if (
-                    sp is not None
-                    and boundary_indices is not None
-                    and not boundary_encoder_only
-                    and not layer.attn.ced_sp_saves_bytes(
-                        sp, boundary_indices.numel(), layer.hc_mult
-                    )
+                # Dense replay or a replicated compressor can erase the payload
+                # saving. Include the narrow projection gather before choosing SP.
+                if residual is not None and residual.is_cuda:
+                    kernels.wait_sinkhorn(residual.device)
+                hidden_states, residual, post_mix, res_mix, pre_mix = (
+                    None if t is None else sp.gather(t)
+                    for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
+                )
+                sp = None
+            ced_positions = (
+                gather_rows(positions, boundary_indices)
+                if boundary_indices is not None and not boundary_encoder_only
+                else None
+            )
+            ced_input_ids = (
+                gather_rows(input_ids, boundary_indices)
+                if boundary_indices is not None
+                and not boundary_encoder_only
+                and input_ids is not None
+                else None
+            )
+            if boundary_indices is not None and steer_rows is not None:
+                steer_rows = gather_rows(
+                    self.glp.step_rows(full_num_tokens), boundary_indices
+                )
+            carry = [residual, res_mix, post_mix, pre_mix, hidden_states]
+            hidden_states = pre_mix = post_mix = res_mix = residual = None
+            active_glp = self.glp if allow_glp else None
+            hidden_states, residual, post_mix, res_mix, pre_mix = cur_layer(
+                carry,
+                positions,
+                input_ids,
+                None,
+                None,
+                None,
+                None,
+                engram_hashes,
+                engram_mask,
+                ced_indices=boundary_indices,
+                sp_rows=sp,
+                ced_positions=ced_positions,
+                ced_input_ids=ced_input_ids,
+                aux_out=pending_aux_out,
+                glp=active_glp,
+                layer_idx=idx,
+                steer_rows=steer_rows if allow_glp else None,
+                encoder_only=boundary_encoder_only,
+            )
+            if getattr(cur_layer, "engram", None) is not None:
+                if self._pending_engram_stage is not None:
+                    stage_fn = self._pending_engram_stage
+                    self._pending_engram_stage = None
+                    stage_fn()
+                elif (
+                    getattr(cur_layer.engram, "layer_hash_index", 0) == 1
+                    and self._pending_engram_prefetch is not None
                 ):
-                    # Dense replay or a replicated compressor can erase the payload
-                    # saving. Include the narrow projection gather before choosing SP.
+                    prefetch_fn = self._pending_engram_prefetch
+                    self._pending_engram_prefetch = None
+                    prefetch_fn()
+            if boundary_indices is not None:
+                sp = None  # The boundary returns replicated compact decoder rows.
+            if pending_aux_out is not None:
+                aux_hidden_state = pending_aux_out
+                pending_aux_out = None
+                if sp is not None:
+                    aux_hidden_state = sp.gather(aux_hidden_state)
+                if decoder_compacted:
+                    aux_hidden_state = scatter_rows(
+                        aux_hidden_state, ced_indices, full_num_tokens
+                    )
+                aux_hidden_states.append(aux_hidden_state)
+            if boundary_encoder_only:
+                l2_prefetch.join()
+                if self._sink_columns is not None:
+                    from spark_ds41.tilelang import columns as columns_mod
+
+                    columns_mod.zero_(self._sink_columns[:full_num_tokens])
+                zeros = getattr(self, "_encoder_only_zeros", None)
+                if (
+                    zeros is None
+                    or zeros.shape[0] < full_num_tokens
+                    or zeros.device != positions.device
+                ):
+                    cap = max(
+                        full_num_tokens,
+                        getattr(self, "_max_num_batched_tokens", full_num_tokens),
+                    )
+                    zeros = torch.zeros(
+                        (cap, self.config.hidden_size),
+                        dtype=cur_layer.attn_norm.weight.dtype,
+                        device=positions.device,
+                    )
+                    self._encoder_only_zeros = zeros
+                out_hidden = zeros[:full_num_tokens]
+                self._pending_engram_stage = None
+                self._pending_engram_prefetch = None
+                if len(self.aux_hidden_state_layers) > 0:
+                    return True, (
+                        out_hidden,
+                        [out_hidden for _ in self.aux_hidden_state_layers],
+                    )
+                return True, out_hidden
+            if boundary_indices is not None:
+                assert ced_positions is not None
+                positions = ced_positions
+                input_ids = ced_input_ids
+                decoder_compacted = True
+            if active_glp is not None:
+                glp_layers = getattr(active_glp, "layers", None)
+                if glp_layers is None or idx in glp_layers:
                     if residual is not None and residual.is_cuda:
                         kernels.wait_sinkhorn(residual.device)
-                    hidden_states, residual, post_mix, res_mix, pre_mix = (
-                        None if t is None else sp.gather(t)
-                        for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
+                    active_glp.steer(
+                        idx, hidden_states, residual, post_mix, res_mix, steer_rows
                     )
-                    sp = None
-                ced_positions = (
-                    gather_rows(positions, boundary_indices)
-                    if boundary_indices is not None and not boundary_encoder_only
+            if capture_aux and idx + 1 in self.aux_hidden_state_layers:
+                # Reconstruct the aux hidden state for draft models
+                aux_out = (
+                    self._graph_out(
+                        getattr(self, "_aux_slot_base_cached", 0)
+                        + len(aux_hidden_states),
+                        full_num_tokens,
+                    )
+                    if sp is None and not decoder_compacted
                     else None
                 )
-                ced_input_ids = (
-                    gather_rows(input_ids, boundary_indices)
-                    if boundary_indices is not None
-                    and not boundary_encoder_only
-                    and input_ids is not None
+                next_layer = (
+                    self.layers[idx + 1]
+                    if idx + 1 < self.end_layer and not boundary_stop_next
                     else None
                 )
-                if boundary_indices is not None and steer_rows is not None:
-                    steer_rows = gather_rows(
-                        self.glp.step_rows(full_num_tokens), boundary_indices
+                can_fuse_into_next_pre = (
+                    next_layer is not None
+                    and getattr(next_layer.mhc, "supports_fused_aux", False)
+                    and (
+                        getattr(next_layer, "engram", None) is None
+                        or engram_hashes is None
                     )
-                carry = [residual, res_mix, post_mix, pre_mix, hidden_states]
-                hidden_states = pre_mix = post_mix = res_mix = residual = None
-                hidden_states, residual, post_mix, res_mix, pre_mix = layer(
-                    carry,
-                    positions,
-                    input_ids,
-                    None,
-                    None,
-                    None,
-                    None,
-                    engram_hashes,
-                    engram_mask,
-                    ced_indices=boundary_indices,
-                    sp_rows=sp,
-                    ced_positions=ced_positions,
-                    ced_input_ids=ced_input_ids,
-                    aux_out=pending_aux_out,
-                    glp=self.glp,
-                    layer_idx=idx,
-                    steer_rows=steer_rows,
-                    encoder_only=boundary_encoder_only,
+                    and (ced_indices is None or idx + 1 != self.ced_decoder_start)
                 )
-                if getattr(layer, "engram", None) is not None:
-                    if self._pending_engram_stage is not None:
-                        stage_fn = self._pending_engram_stage
-                        self._pending_engram_stage = None
-                        stage_fn()
-                    elif (
-                        getattr(layer.engram, "layer_hash_index", 0) == 1
-                        and self._pending_engram_prefetch is not None
+                if can_fuse_into_next_pre:
+                    if aux_out is None:
+                        aux_out = torch.empty(
+                            (residual.shape[0], self.config.hidden_size),
+                            dtype=residual.dtype,
+                            device=residual.device,
+                        )
+                    pending_aux_out = aux_out
+                else:
+                    if idx + 1 != self.end_layer and callable(
+                        getattr(cur_layer.mhc, "post_collapse", None)
                     ):
-                        prefetch_fn = self._pending_engram_prefetch
-                        self._pending_engram_prefetch = None
-                        prefetch_fn()
-                if boundary_indices is not None:
-                    sp = None  # The boundary returns replicated compact decoder rows.
-                if pending_aux_out is not None:
-                    aux_hidden_state = pending_aux_out
-                    pending_aux_out = None
+                        aux_hidden_state = cur_layer.mhc.post_collapse(
+                            hidden_states, residual, post_mix, res_mix, out=aux_out
+                        )
+                    else:
+                        aux_recon = cur_layer.mhc.post(
+                            hidden_states, residual, post_mix, res_mix
+                        )
+                        aux_hidden_state = (
+                            cur_layer.mhc.collapse(aux_recon)
+                            if aux_out is None
+                            else cur_layer.mhc.collapse(aux_recon, out=aux_out)
+                        )
+                        if idx + 1 == self.end_layer:
+                            final_aux_recon = aux_recon
+                        del aux_recon
                     if sp is not None:
                         aux_hidden_state = sp.gather(aux_hidden_state)
                     if decoder_compacted:
@@ -1218,108 +1376,167 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             aux_hidden_state, ced_indices, full_num_tokens
                         )
                     aux_hidden_states.append(aux_hidden_state)
-                if boundary_encoder_only:
-                    l2_prefetch.join()
-                    if self._sink_columns is not None:
-                        from spark_ds41.tilelang import columns as columns_mod
+            return False, None
 
-                        columns_mod.zero_(self._sink_columns[:full_num_tokens])
-                    zeros = getattr(self, "_encoder_only_zeros", None)
-                    if (
-                        zeros is None
-                        or zeros.shape[0] < full_num_tokens
-                        or zeros.device != positions.device
-                    ):
-                        cap = max(
-                            full_num_tokens,
-                            getattr(self, "_max_num_batched_tokens", full_num_tokens),
-                        )
-                        zeros = torch.zeros(
-                            (cap, self.config.hidden_size),
-                            dtype=layer.attn_norm.weight.dtype,
-                            device=positions.device,
-                        )
-                        self._encoder_only_zeros = zeros
-                    out_hidden = zeros[:full_num_tokens]
-                    self._pending_engram_stage = None
-                    self._pending_engram_prefetch = None
-                    if len(self.aux_hidden_state_layers) > 0:
-                        return out_hidden, [
-                            out_hidden for _ in self.aux_hidden_state_layers
-                        ]
-                    return out_hidden
-                if boundary_indices is not None:
-                    assert ced_positions is not None
-                    positions = ced_positions
-                    input_ids = ced_input_ids
-                    decoder_compacted = True
-                if self.glp is not None:
-                    glp_layers = getattr(self.glp, "layers", None)
-                    if glp_layers is None or idx in glp_layers:
-                        if residual is not None and residual.is_cuda:
-                            kernels.wait_sinkhorn(residual.device)
-                        self.glp.steer(
-                            idx, hidden_states, residual, post_mix, res_mix, steer_rows
-                        )
-                if idx + 1 in self.aux_hidden_state_layers:
-                    # Reconstruct the aux hidden state for draft models
-                    aux_out = (
-                        self._graph_out(
-                            getattr(self, "_aux_slot_base_cached", 0) + len(aux_hidden_states),
-                            full_num_tokens,
-                        )
-                        if sp is None and not decoder_compacted
-                        else None
+        with kernels.async_sinkhorn(use_async_sinkhorn):
+            if loop is None or self.end_layer <= loop.core_start:
+                for idx, layer in enumerate(
+                    islice(self.layers, self.start_layer, self.end_layer),
+                    start=self.start_layer,
+                ):
+                    done, early = _step_layer(idx, layer)
+                    if done:
+                        return early
+            else:
+                if not loop.weights_bound:
+                    loop.bind_weights(self)
+                for idx in range(self.start_layer, loop.core_start):
+                    layer = self.layers[idx]
+                    done, early = _step_layer(
+                        idx,
+                        layer,
+                        boundary_stop_next=(idx + 1 == loop.core_start),
                     )
-                    next_layer = (
-                        self.layers[idx + 1] if idx + 1 < self.end_layer else None
+                    if done:
+                        return early
+                if sp is not None:
+                    if residual is not None and residual.is_cuda:
+                        kernels.wait_sinkhorn(residual.device)
+                    hidden_states, residual, post_mix, res_mix, pre_mix = (
+                        None if t is None else sp.gather(t)
+                        for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
                     )
-                    can_fuse_into_next_pre = (
-                        next_layer is not None
-                        and getattr(next_layer.mhc, "supports_fused_aux", False)
-                        and (
-                            getattr(next_layer, "engram", None) is None
-                            or engram_hashes is None
-                        )
-                        and (
-                            ced_indices is None
-                            or idx + 1 != self.ced_decoder_start
-                        )
-                    )
-                    if can_fuse_into_next_pre:
-                        if aux_out is None:
-                            aux_out = torch.empty(
-                                (residual.shape[0], self.config.hidden_size),
-                                dtype=residual.dtype,
-                                device=residual.device,
+                    if steer_rows is not None and self.glp is not None:
+                        steer_rows = (
+                            gather_rows(
+                                self.glp.step_rows(full_num_tokens), ced_indices
                             )
-                        pending_aux_out = aux_out
-                    else:
-                        if idx + 1 != self.end_layer and callable(
-                            getattr(layer.mhc, "post_collapse", None)
+                            if decoder_compacted and ced_indices is not None
+                            else self.glp.step_rows(full_num_tokens)
+                        )
+                    sp = None
+                if residual is not None:
+                    if residual.is_cuda:
+                        kernels.wait_sinkhorn(residual.device)
+                    anchor_h = self.layers[loop.core_start - 1].mhc.post(
+                        hidden_states, residual, post_mix, res_mix
+                    )
+                else:
+                    anchor_h = hidden_states
+                anchor_pre = pre_mix
+                hidden_states = residual = post_mix = res_mix = pre_mix = None
+
+                saved_topk: torch.Tensor | None = None
+                core_start_attn = self.layers[loop.core_start].attn
+                topk_buf = getattr(self, "topk_indices_buffer", None)
+                if (
+                    loop.depth > 1
+                    and topk_buf is not None
+                    and not getattr(core_start_attn, "is_index_source", True)
+                ):
+                    saved_topk = topk_buf[: positions.shape[0]].clone()
+
+                s_first: torch.Tensor | None = None
+                s_prev: torch.Tensor | None = None
+                s_curr: torch.Tensor | None = None
+                s_pre_curr: torch.Tensor | None = None
+                try:
+                    for p in range(loop.depth):
+                        if (
+                            p > 0
+                            and saved_topk is not None
+                            and topk_buf is not None
                         ):
-                            aux_hidden_state = layer.mhc.post_collapse(
-                                hidden_states, residual, post_mix, res_mix, out=aux_out
+                            topk_buf[: positions.shape[0]].copy_(saved_topk)
+                        if p == 0:
+                            pass_in = (
+                                anchor_h.clone() if loop.depth > 1 else anchor_h
                             )
                         else:
-                            aux_recon = layer.mhc.post(
-                                hidden_states, residual, post_mix, res_mix
+                            ew = loop.entries[min(p, loop.bundle.passes - 1)]
+                            if ew.is_zero:
+                                pass_in = (
+                                    anchor_h.clone()
+                                    if p + 1 < loop.depth
+                                    else anchor_h
+                                )
+                            else:
+                                assert s_curr is not None
+                                pass_in = entry_apply(
+                                    anchor_h,
+                                    s_curr,
+                                    ew.gs,
+                                    ew.gm,
+                                    ew.a,
+                                    ew.b,
+                                    zero_short_circuit=False,
+                                )
+                        lora_on = (p >= 1) or loop.bundle.control
+                        for lid in range(loop.core_start, loop.core_end):
+                            set_layer_loop_state(
+                                self.layers[lid], pass_idx=p, lora_active=lora_on
                             )
-                            aux_hidden_state = (
-                                layer.mhc.collapse(aux_recon)
-                                if aux_out is None
-                                else layer.mhc.collapse(aux_recon, out=aux_out)
+                        hidden_states = pass_in
+                        pre_mix = anchor_pre
+                        post_mix = res_mix = residual = None
+                        is_final_pass = p == loop.depth - 1
+                        for idx in range(loop.core_start, loop.core_end):
+                            layer = self.layers[idx]
+                            done, early = _step_layer(
+                                idx,
+                                layer,
+                                capture_aux=is_final_pass,
+                                allow_glp=is_final_pass,
+                                boundary_stop_next=(idx + 1 == loop.core_end),
                             )
-                            if idx + 1 == self.end_layer:
-                                final_aux_recon = aux_recon
-                            del aux_recon
-                        if sp is not None:
-                            aux_hidden_state = sp.gather(aux_hidden_state)
-                        if decoder_compacted:
-                            aux_hidden_state = scatter_rows(
-                                aux_hidden_state, ced_indices, full_num_tokens
+                            if done:
+                                return early
+                        if residual is not None and residual.is_cuda:
+                            kernels.wait_sinkhorn(residual.device)
+                        s_next = self.layers[loop.core_end - 1].mhc.post(
+                            hidden_states, residual, post_mix, res_mix
+                        )
+                        if p == 0:
+                            s_first = s_next
+                        s_prev = s_curr
+                        s_curr = s_next
+                        s_pre_curr = pre_mix
+                        hidden_states = residual = post_mix = res_mix = pre_mix = None
+                finally:
+                    for lid in range(loop.core_start, loop.core_end):
+                        set_layer_loop_state(
+                            self.layers[lid], pass_idx=0, lora_active=False
+                        )
+
+                assert s_curr is not None and s_pre_curr is not None
+                coda_in = s_curr
+                if loop.depth >= 2 and loop.cfg.cd_omega != 0.0:
+                    ref = s_prev if loop.cfg.cd_ref == "prev" else s_first
+                    assert ref is not None
+                    coda_in = loop_cd(s_curr, ref, loop.cfg.cd_omega)
+
+                hidden_states = coda_in
+                pre_mix = s_pre_curr
+                post_mix = res_mix = residual = None
+                if loop.core_end < self.end_layer:
+                    coda_lora_on = loop.depth > 1 or loop.bundle.control
+                    try:
+                        for lid in range(loop.core_end, self.end_layer):
+                            set_layer_loop_state(
+                                self.layers[lid],
+                                pass_idx=0,
+                                lora_active=coda_lora_on,
                             )
-                        aux_hidden_states.append(aux_hidden_state)
+                        for idx in range(loop.core_end, self.end_layer):
+                            layer = self.layers[idx]
+                            done, early = _step_layer(idx, layer)
+                            if done:
+                                return early
+                    finally:
+                        for lid in range(loop.core_end, self.end_layer):
+                            set_layer_loop_state(
+                                self.layers[lid], pass_idx=0, lora_active=False
+                            )
         self._pending_engram_stage = None
         self._pending_engram_prefetch = None
         l2_prefetch.join()
@@ -1345,6 +1562,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
         fused_final_collapse_norm = (
             layer is not None
+            and residual is not None
             and last_rank
             and self.end_layer not in self.aux_hidden_state_layers
             and callable(getattr(layer.mhc, "post_collapse_norm", None))
@@ -1352,6 +1570,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         fused_final_collapse = (
             not fused_final_collapse_norm
             and layer is not None
+            and residual is not None
             and last_rank
             and self.end_layer not in self.aux_hidden_state_layers
             and self._sink_columns is None
@@ -1377,7 +1596,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 hidden_states, residual, post_mix, res_mix, pre_mix
             )
             del final_aux_recon, residual, post_mix, res_mix, pre_mix
-        elif layer is not None:
+        elif layer is not None and residual is not None:
             # Reuse if the last layer was captured as an aux hidden state
             if self.end_layer in self.aux_hidden_state_layers:
                 hidden_states = final_aux_recon
@@ -1948,4 +2167,5 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
                 module.setup_wo_projection()
             if isinstance(module, Engram):
                 module.process_weights_after_loading()
+        self.model.bind_loop_weights()
         self.model.finalize_expert_slot_cache()

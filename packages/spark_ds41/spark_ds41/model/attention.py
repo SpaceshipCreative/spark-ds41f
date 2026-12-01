@@ -472,6 +472,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         prefix,
         topk_indices_buffer=None,
         aux_stream_list=None,
+        *,
+        num_loop_passes: int = 1,
+        has_wo_lora: bool = False,
     ):
         super().__init__()
         self.config = vllm_config
@@ -606,6 +609,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 for param in linear.parameters():
                     set_weight_attrs(param, {"allow_tp_padding": True})
         self._wo_projection_weights = None
+        self._has_wo_lora = has_wo_lora
+        self._dsv41_lora = None
+        self._dsv41_lora_active = False
         self._l2pf_wo = None
         self._l2pf_ffn = None
         self._l2pf_comp = None
@@ -627,6 +633,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             kind="swa",
             window=self.window_size,
             draft=self.is_draft,
+        )
+        self._base_swa_cache_layer = self.swa_cache_layer
+        self.pass_swa_caches = nn.ModuleList(
+            [
+                _Cache(
+                    vllm_config,
+                    f"{prefix}.swa_cache.pass{p}",
+                    kind="swa",
+                    window=self.window_size,
+                    draft=self.is_draft,
+                )
+                for p in range(1, num_loop_passes)
+            ]
         )
         self.compressor = (
             DeepseekCompressor(
@@ -791,7 +810,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
 
     def _owned_caches(self) -> list:
         """The cache layers this layer allocates: one per KV-cache group it joins."""
-        caches = [self.swa_cache_layer]
+        caches = [self.swa_cache_layer, *self.pass_swa_caches]
         if self.is_kv_source:
             caches.append(self)
         if self.indexer is not None and self.indexer.owns_k:
@@ -972,15 +991,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             ratio=self.compress_ratio if cache_kind == "indexed" else 1,
         )
 
-    def insert_context_kv(self, kv, positions, slot_mapping):
+    def insert_context_kv(self, kv, positions, slot_mapping, *, swa_cache_layer=None):
         if not self._ready:
             raise RuntimeError("V4.1 attention metadata is not prepared")
+        swa_layer = (
+            self.swa_cache_layer if swa_cache_layer is None else swa_cache_layer
+        )
         rotated = self._rope(kv, positions, "kv")
         self._write_v41_cache(
             rotated,
-            self.swa_cache_layer.kv_cache,
+            swa_layer.kv_cache,
             slot_mapping,
-            page_size=self.swa_cache_layer.block_size,
+            page_size=swa_layer.block_size,
             cache_kind="swa",
         )
 
@@ -1006,12 +1028,20 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         return metadata
 
     @eager_break_during_capture
-    def _cache_context_kv(self, kv, positions):
+    def _cache_context_kv(self, kv, positions, swa_cache_layer=None):
         # Resolve live request metadata inside the eager segment. A captured
         # slot-mapping argument could refer to a previous request's cache pages.
+        swa_layer = (
+            self.swa_cache_layer if swa_cache_layer is None else swa_cache_layer
+        )
         metadata = get_forward_context().attn_metadata
-        swa = self._query_metadata(metadata[self.swa_cache_layer.prefix])
-        self.insert_context_kv(kv, positions, swa.slot_mapping[: kv.shape[0]])
+        swa = self._query_metadata(metadata[swa_layer.prefix])
+        self.insert_context_kv(
+            kv,
+            positions,
+            swa.slot_mapping[: kv.shape[0]],
+            swa_cache_layer=swa_layer,
+        )
 
     def ced_sp_saves_bytes(self, sp_rows, replay_rows, hc_mult):
         """Keep the compact boundary only when its gathered payload is smaller.
@@ -1557,21 +1587,64 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         )
         return qr, kv, q_cast
 
+    def _fused_wqa_wkv_proj(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        qr_kv, _ = self.fused_wqa_wkv(hidden_states)
+        lora = self._dsv41_lora if self._dsv41_lora_active else None
+        if lora is not None and (lora.wq_a is not None or lora.wkv is not None):
+            from spark_ds41.model.loop import lora_delta
+
+            qr_kv = qr_kv.clone()
+            if lora.wq_a is not None:
+                qr_kv[..., : self.q_lora_rank] += lora_delta(
+                    hidden_states,
+                    lora.wq_a[0],
+                    lora.wq_a[1],
+                    lora.scale,
+                    qr_kv.dtype,
+                )
+            if lora.wkv is not None:
+                qr_kv[..., self.q_lora_rank :] += lora_delta(
+                    hidden_states,
+                    lora.wkv[0],
+                    lora.wkv[1],
+                    lora.scale,
+                    qr_kv.dtype,
+                )
+        return qr_kv
+
+    def _wq_b_proj(
+        self, qr: torch.Tensor, rows: int, *, lora_active: bool | None = None
+    ) -> torch.Tensor:
+        q = self.wq_b(qr)
+        active = self._dsv41_lora_active if lora_active is None else lora_active
+        lora = self._dsv41_lora if active else None
+        if lora is not None and lora.wq_b is not None:
+            from spark_ds41.model.loop import lora_delta
+
+            q = q + lora_delta(qr, lora.wq_b[0], lora.wq_b[1], lora.scale, q.dtype)
+        return q.view(rows, self.n_local_heads, 512)
+
     def _forward(self, positions, hidden_states):
         if not self._ready:
             raise RuntimeError("V4.1 attention metadata is not prepared")
         sp_rows = sp_prefill.current()
+        swa_cache_layer = self.swa_cache_layer
+        lora_active = self._dsv41_lora_active
         index_weights = None
         pre_index_query = None
         finish_front = None
         front = None
         q_cast = None
         local_hidden = None
-        if sp_rows is not None and (
-            self.compressor is None
-            or (
-                type(self.compressor) is DeepseekCompressor
-                and getattr(self.compressor, "_sp_kernel", None) is not None
+        if (
+            sp_rows is not None
+            and not lora_active
+            and (
+                self.compressor is None
+                or (
+                    type(self.compressor) is DeepseekCompressor
+                    and getattr(self.compressor, "_sp_kernel", None) is not None
+                )
             )
         ):
             if self.compressor is not None:
@@ -1586,7 +1659,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 # front (projection, q norm + MXFP8 cast, kv norm + RoPE + SWA record
                 # packing, local index weights) runs on this rank's rows; only the
                 # MXFP8 q cast and SWA records are gathered.
-                qr_kv, _ = self.fused_wqa_wkv(hidden_states)
+                qr_kv = self._fused_wqa_wkv_proj(hidden_states)
                 (
                     front,
                     qr,
@@ -1623,7 +1696,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     (index_weights,) = rest
                 rows = hidden_states.shape[0]
                 with kernels.mxfp8_inputs(gathered):
-                    qr_kv, _ = self.fused_wqa_wkv(hidden_states)
+                    qr_kv = self._fused_wqa_wkv_proj(hidden_states)
                 del gathered
                 hidden_states = None
                 qr, kv = qr_kv.split((self.q_lora_rank, 512), dim=-1)
@@ -1638,7 +1711,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 gathered = kernels.cast_mxfp8(hidden_states)
             rows = hidden_states.shape[0]
             with kernels.mxfp8_inputs(gathered):
-                qr_kv, _ = self.fused_wqa_wkv(hidden_states)
+                qr_kv = self._fused_wqa_wkv_proj(hidden_states)
             del gathered
             front = self._front(qr_kv, positions)
             if front is None:
@@ -1662,7 +1735,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             get_forward_context().attn_metadata,
         )
         original_swa = (
-            metadata[self.swa_cache_layer.prefix]
+            metadata[swa_cache_layer.prefix]
             if isinstance(metadata, dict)
             else None
         )
@@ -1690,7 +1763,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             q = None
         elif self.n_local_heads > 0:
             with kernels.mxfp8_inputs(q_cast):
-                q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
+                q = self._wq_b_proj(qr, rows, lora_active=lora_active)
         else:
             q = torch.empty((rows, 0, 512), dtype=qr.dtype, device=qr.device)
         if not defer_q:
@@ -1709,7 +1782,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             if not overlap_decode and not defer_q and self.n_local_heads > 0:
                 q = self._rope(q, positions, "q")
             if not front_wrote_kv:  # the front's kernel wrote the record
-                self._cache_context_kv(kv, positions)
+                self._cache_context_kv(
+                    kv, positions, swa_cache_layer=swa_cache_layer
+                )
             if overlap_decode:
                 index_query = self._forward_decode_overlapped(
                     q,
@@ -1725,7 +1800,15 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 )
                 del q_cast, qr, hidden_states, index_weights
                 output = torch.empty_like(q)
-                self.forward_mqa(q, kv, positions, output, index_query=index_query)
+                self.forward_mqa(
+                    q,
+                    kv,
+                    positions,
+                    output,
+                    index_query=index_query,
+                    swa_cache_layer=swa_cache_layer,
+                    lora_active=lora_active,
+                )
                 del q, kv, index_query
             else:
                 if swa is original_swa:
@@ -1794,11 +1877,21 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                         index_query=index_query,
                         deferred_q=deferred_q,
                         finish_front=finish_front,
+                        swa_cache_layer=swa_cache_layer,
+                        lora_active=lora_active,
                     )
                 else:
                     if finish_front is not None:
                         finish_front()
-                    self.forward_mqa(q, kv, positions, output, index_query=index_query)
+                    self.forward_mqa(
+                        q,
+                        kv,
+                        positions,
+                        output,
+                        index_query=index_query,
+                        swa_cache_layer=swa_cache_layer,
+                        lora_active=lora_active,
+                    )
                 del q, kv, index_query, deferred_q
         return self._o_proj(output, sp_rows=sp_rows)
 
@@ -2007,10 +2100,15 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         index_query=None,
         deferred_q=None,
         finish_front=None,
+        swa_cache_layer=None,
+        lora_active=None,
     ):
         pending_aux = self.__dict__.pop("_pending_decode_aux", None)
+        swa_layer = (
+            self.swa_cache_layer if swa_cache_layer is None else swa_cache_layer
+        )
         metadata = get_forward_context().attn_metadata
-        swa = self._query_metadata(metadata[self.swa_cache_layer.prefix])
+        swa = self._query_metadata(metadata[swa_layer.prefix])
         mode = "decode" if swa.is_decode else "extend"
         if output is not None:
             rows = output.shape[0]
@@ -2267,7 +2365,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 qr, q_cast = deferred_q
                 deferred_q = None
                 with kernels.mxfp8_inputs(q_cast):
-                    q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
+                    q = self._wq_b_proj(qr, rows, lora_active=lora_active)
                 del qr, q_cast
                 self._issue_wo_prefetch(rows, after="q-b")
                 q = self._rope(q, positions, "q")
@@ -2275,7 +2373,15 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 output = torch.empty_like(q)
             pad_kw = {"is_padding": pad_mask} if pad_mask is not None else {}
             self._attend_split(
-                q, output, positions, swa, main, owner, rows, decode_rows,
+                q,
+                output,
+                positions,
+                swa,
+                main,
+                owner,
+                rows,
+                decode_rows,
+                swa_cache=swa_layer.kv_cache,
                 **pad_kw,
             )
             return output
@@ -2286,7 +2392,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             qr, q_cast = deferred_q
             deferred_q = None
             with kernels.mxfp8_inputs(q_cast):
-                q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
+                q = self._wq_b_proj(qr, rows, lora_active=lora_active)
             del qr, q_cast
             self._issue_wo_prefetch(rows, after="q-b")
             q = self._rope(q, positions, "q")
@@ -2343,6 +2449,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             output,
             scratch=scratch,
             positions=positions,
+            swa_cache=swa_layer.kv_cache,
             swa_indices=swa_indices[:rows],
             swa_lengths=swa_lengths[:rows],
             **kwargs,
@@ -2424,7 +2531,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         return entry[4]
 
     def _attend_split(
-        self, q, output, positions, swa, main, owner, rows, decode_rows, *, is_padding=None
+        self,
+        q,
+        output,
+        positions,
+        swa,
+        main,
+        owner,
+        rows,
+        decode_rows,
+        *,
+        swa_cache=None,
+        is_padding=None,
     ):
         """A mixed step's attention: its decode requests' rows on the decode plan,
         the rest on the extend plan. Mixed steps run eagerly, so the per-row
@@ -2493,6 +2611,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 output[lo:hi],
                 scratch=list(scratch),
                 positions=positions[lo:hi],
+                swa_cache=swa_cache,
                 swa_indices=swa_indices[lo:hi],
                 swa_lengths=swa_lengths[lo:hi],
                 **kwargs,
@@ -2702,8 +2821,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         # The checkpoint tensors in place, no packing.
         self.wo_a.o_lora_rank = rank
         self._wo_projection_weights = TileLangWOProjection(
-            self.wo_a, self.wo_b, groups=groups
+            self.wo_a,
+            self.wo_b,
+            groups=groups,
+            has_lora=self._has_wo_lora,
         )
+        self._wo_projection_weights._dsv41_lora = self._dsv41_lora
+        self._wo_projection_weights._dsv41_lora_active = self._dsv41_lora_active
         enable_sp = getattr(self._wo_projection_weights, "enable_sp", None)
         if enable_sp is not None:
             enable_sp(self._sp_wo_rank_groups())

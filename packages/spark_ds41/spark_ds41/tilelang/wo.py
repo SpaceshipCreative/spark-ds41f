@@ -45,11 +45,13 @@ from .gemm import (
     TILE_CONTIGUOUS_FP8,
     TILE_WEIGHT_K,
     fp8_prefill_config,
+    fp8w_bf16_gemm,
     fp8w_bf16_gemm_cast,
     fp8w_bf16_gemm_partials,
     mxfp8_gemm,
     pack_weight_tiles,
     scale_words,
+    splitk_reduce,
     splitk_reduce_cast,
     unpack_weight_tiles,
 )
@@ -61,6 +63,7 @@ from .linear import (
     _declare_block32,
     _launch,
     _scratch,
+    cast_mxfp8,
 )
 
 # WO-A's W8A16 GEMM sums K in _WO_A_SHARDS shards at every row count, each from zero,
@@ -126,16 +129,17 @@ def _wo_a_tile(bucket: int | None, groups: int, k: int) -> dict:
 class _Weight:
     """A block-32 FP8 weight and its scales; weak-referenceable for the custom op."""
 
-    def __init__(self, layer: nn.Module, groups: int):
+    def __init__(self, layer: nn.Module, groups: int, *, has_lora: bool = False):
         self.weight = layer.weight.detach()
         self.weight_scale_inv = layer.weight_scale_inv.detach()
         self.groups = groups
+        self.has_lora = has_lora
         _block32_scale_words(self)
 
     def declare_kernels(self) -> None:
-        """Declare the GEMMs; the caller hands them MXFP8 activations, so there is
-        no per-token cast to prepare."""
-        _declare_block32(self, self.groups, cast=False)
+        """Declare the GEMMs; the caller hands them MXFP8 activations unless WO LoRA
+        materializes BF16 ``z`` and casts it via ``per_token_cast``."""
+        _declare_block32(self, self.groups, cast=self.has_lora)
         # Verification steps stay on decode tiles to 128 rows: one 96-row tile to 96
         # and one 128-row tile for 97..128 rows (WIDE_DECODE).
         self.tilelang_decode_rows = 128
@@ -177,11 +181,12 @@ class _GroupedBF16:
     """WO-A for the W8A16 GEMM: the FP8 weight, its UE8M0 exponents (also what the L2
     prefetch reads beside it, as ``tilelang_weight_sf``) and one kernel per row tile."""
 
-    def __init__(self, layer: nn.Module, groups: int):
+    def __init__(self, layer: nn.Module, groups: int, *, has_lora: bool = False):
         self.weight = layer.weight.detach()
         self.tilelang_weight_sf = layer.weight_scale_inv.detach().view(torch.uint8)
         self.columns = self.weight.shape[0]
         self.groups = groups
+        self.has_lora = has_lora
         k = self.weight.shape[1]
         self._tiles = {
             bucket: _wo_a_tile(bucket, groups, k) for bucket in _WO_A_TILES
@@ -189,10 +194,11 @@ class _GroupedBF16:
 
     def _kernels(self) -> dict:
         """Every kernel of WO-A, as calls: one per row bucket, and the split path's
-        reduce."""
+        reduce (plus BF16-epilogue variants when stem LoRA is configured)."""
         n, k = self.weight.shape
         groups = self.groups
         kernels = {}
+        bf16_kernels = {}
         for bucket, tile in self._tiles.items():
             cfg = {**_WO_A_COMMON, **{m: v for m, v in tile.items() if m != "split"}}
             kernels[bucket] = (
@@ -214,10 +220,24 @@ class _GroupedBF16:
                     **cfg,
                 )
             )
-        return {
+            if self.has_lora and not tile["split"]:
+                bf16_kernels[bucket] = prepare.call(
+                    fp8w_bf16_gemm,
+                    n // groups,
+                    k,
+                    groups,
+                    shards=_WO_A_SHARDS,
+                    **cfg,
+                )
+        out = {
             "kernels": kernels,
             "reduce": prepare.call(splitk_reduce_cast, n, _WO_A_SHARDS),
         }
+        if self.has_lora:
+            if bf16_kernels:
+                out["bf16_kernels"] = bf16_kernels
+            out["bf16_reduce"] = prepare.call(splitk_reduce, n, _WO_A_SHARDS)
+        return out
 
     def declare_kernels(self) -> None:
         """Declare WO-A's kernels, bound as ``kernels`` and ``reduce``."""
@@ -254,6 +274,15 @@ class _GroupedBF16:
         self.kernels[bucket](x, self.weight, self.tilelang_weight_sf, partials)
         self.reduce(partials, xq, sf)
 
+    def forward_bf16(self, x: torch.Tensor, out: torch.Tensor, partials=None) -> None:
+        """WO-A of ``x`` rounded to BF16 ``out`` (same 4-shard FP32 reduction order)."""
+        bucket = self.bucket(x.shape[0])
+        if not self._tiles[bucket]["split"]:
+            self.bf16_kernels[bucket](x, self.weight, self.tilelang_weight_sf, out)
+            return
+        self.kernels[bucket](x, self.weight, self.tilelang_weight_sf, partials)
+        self.bf16_reduce(partials, out)
+
 
 class TileLangWOProjection:
     """WO-A and WO-B of one attention layer (built after loading; its layer declares
@@ -266,9 +295,10 @@ class TileLangWOProjection:
         *,
         groups: int,
         rank_width: int | None = None,
+        has_lora: bool = False,
     ):
-        self.a = _GroupedBF16(wo_a, groups)
-        self.b = _Weight(wo_b, 1)
+        self.a = _GroupedBF16(wo_a, groups, has_lora=has_lora)
+        self.b = _Weight(wo_b, 1, has_lora=has_lora)
         if SPLIT_FP8.get(tuple(self.b.weight.shape)):
             raise ValueError("WO-B takes WO-A's MXFP8 output: no split-K path")
         self.hidden = wo_b.weight.shape[0]
@@ -283,6 +313,8 @@ class TileLangWOProjection:
         )
         self.sp_rank_groups: tuple[int, ...] = ()
         self.sp_shards: tuple[_Weight | _PeerWeight, ...] | None = None
+        self._dsv41_lora = None
+        self._dsv41_lora_active: bool = False
 
     def enable_sp(self, rank_groups: tuple[int, ...]) -> None:
         """Record every TP rank's trimmed WO group count for SP local projection."""
@@ -557,9 +589,38 @@ class TileLangWOProjection:
             columns.zero_(out[:rows])
             return out
         scratch = current_preallocated_workspace()
+        partial_specs = self.a.partial_specs(rows)
+        lora = self._dsv41_lora if self._dsv41_lora_active else None
+        if lora is not None and (lora.wo_a is not None or lora.wo_b is not None):
+            from spark_ds41.model.loop import grouped_wo_a_lora_delta, lora_delta
+
+            partials = (
+                _scratch(partial_specs, scratch)[0] if partial_specs else None
+            )
+            z = torch.empty(
+                (rows, self.a.columns), dtype=torch.bfloat16, device=o.device
+            )
+            self.a.forward_bf16(o.view(rows, -1), z, partials)
+            if lora.wo_a is not None:
+                z_groups = z.view(rows, self.a.groups, self.rank_width)
+                z_groups.add_(
+                    grouped_wo_a_lora_delta(
+                        o.view(rows, self.a.groups, -1),
+                        lora.wo_a[0],
+                        lora.wo_a[1],
+                        lora.scale,
+                        z.dtype,
+                    )
+                )
+            z_cast = cast_mxfp8(z)
+            _block32_gemm(self.b, z_cast.values, z_cast.scales, out, rows)
+            if lora.wo_b is not None:
+                out[:rows].add_(
+                    lora_delta(z, lora.wo_b[0], lora.wo_b[1], lora.scale, out.dtype)
+                )
+            return out
         # One borrow for everything live at once: WO-A's partials, then WO-B's MXFP8
         # input in whole decode tiles.
-        partial_specs = self.a.partial_specs(rows)
         views = _scratch(
             (
                 *partial_specs,

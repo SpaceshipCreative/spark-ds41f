@@ -17,6 +17,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -151,6 +152,37 @@ class DeepseekV4MLP(nn.Module):
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
+        lora = (
+            getattr(self, "_dsv41_lora", None)
+            if getattr(self, "_dsv41_lora_active", False)
+            else None
+        )
+        if lora is not None and (
+            lora.w1 is not None or lora.w3 is not None or lora.w2 is not None
+        ):
+            from spark_ds41.model.loop import lora_delta
+
+            if lora.w1 is not None or lora.w3 is not None:
+                inter_local = gate_up.shape[-1] // 2
+                gate_up = gate_up.clone()
+                if lora.w1 is not None:
+                    gate_up[..., :inter_local] += lora_delta(
+                        x, lora.w1[0], lora.w1[1], lora.scale, gate_up.dtype
+                    )
+                if lora.w3 is not None:
+                    gate_up[..., inter_local:] += lora_delta(
+                        x, lora.w3[0], lora.w3[1], lora.scale, gate_up.dtype
+                    )
+            act = self.act_fn(gate_up)
+            out, _ = self.down_proj(act)
+            if lora.w2 is not None:
+                d = lora_delta(act, lora.w2[0], lora.w2[1], lora.scale, out.dtype)
+                if getattr(self.down_proj, "reduce_results", False) and (
+                    get_tensor_model_parallel_world_size() > 1
+                ):
+                    d = tensor_model_parallel_all_reduce(d)
+                out = out + d
+            return out
         forward_mxfp8 = getattr(self.act_fn, "forward_mxfp8", None)
         if forward_mxfp8 is not None and getattr(
             self.down_proj, "tilelang_mxfp8_input", False

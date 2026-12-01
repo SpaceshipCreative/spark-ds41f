@@ -1,0 +1,33 @@
+{
+  "notes": "zero-rebuild screening overlay on spark-ds41f:candidate-78 at tp4-ring: R5-A@300 T=2 + LoopCD (omega=0.3) via read-only packages/spark_ds41 mount",
+  "extends": {
+    "config": "experiments/2026-10-26-spark-ds41f-candidate/candidate-78/tp4.json"
+  },
+  "set": {
+    "container": {
+      "mounts": [
+        [
+          "{checkout}/cache",
+          "/cache",
+          "rw"
+        ],
+        [
+          "{checkout}/packages/spark_ds41",
+          "/opt/spark-ds41f/candidate/spark_ds41",
+          "ro"
+        ]
+      ]
+    },
+    "environment": {
+      "PYTHONPATH": "/opt/spark-ds41f/candidate/spark_ds41:/opt/spark-ds41f/candidate/vllm",
+      "DSV41_LOOP_DIR": "/cache/loop-adapters/r5a-000300",
+      "DSV41_LOOP_DEPTH": "2",
+      "DSV41_LOOP_ZERO": "0",
+      "DSV41_LOOP_CD_OMEGA": "0.3",
+      "DSV41_LOOP_CD_REF": "prev"
+    },
+    "deployment": {
+      "branch": "dsv41-loop"
+    }
+  }
+}

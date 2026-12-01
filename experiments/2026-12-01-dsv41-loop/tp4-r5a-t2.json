@@ -1,0 +1,15 @@
+{
+  "notes": "dsv41-loop R5-A@300 at tp4-ring: T=2 recurrent depth over L24-35 + L36-39 coda (LoopCD off)",
+  "extends": {
+    "config": "experiments/2026-12-01-dsv41-loop/tp4.json"
+  },
+  "set": {
+    "environment": {
+      "DSV41_LOOP_DIR": "/cache/loop-adapters/r5a-000300",
+      "DSV41_LOOP_DEPTH": "2",
+      "DSV41_LOOP_ZERO": "0",
+      "DSV41_LOOP_CD_OMEGA": "0.0",
+      "DSV41_LOOP_CD_REF": "prev"
+    }
+  }
+}

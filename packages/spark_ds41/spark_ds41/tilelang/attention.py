@@ -204,7 +204,17 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
                 "SWA",
                 self.swa_cache_layer.kv_cache,
                 self.swa_cache_layer.block_size * 528,
-            )
+            ),
+            *(
+                (
+                    f"SWA pass {idx + 1}",
+                    pass_cache.kv_cache,
+                    pass_cache.block_size * 528,
+                )
+                for idx, pass_cache in enumerate(
+                    getattr(self, "pass_swa_caches", ())
+                )
+            ),
         ]
         if self.compress_ratio:
             caches.append(("indexed", self._owner().kv_cache, self._main_page * 288))
@@ -339,7 +349,17 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
             scratch=scratch,
         )
 
-    def _attend(self, mode: str, q, output, *, scratch, positions, **indices):
+    def _attend(
+        self,
+        mode: str,
+        q,
+        output,
+        *,
+        scratch,
+        positions,
+        swa_cache=None,
+        **indices,
+    ):
         indexed = {}
         if "indexed_indices" in indices:
             indexed = dict(
@@ -350,7 +370,7 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
             )
         self._tilelang().mla.run(
             q,
-            self.swa_cache_layer.kv_cache,
+            self.swa_cache_layer.kv_cache if swa_cache is None else swa_cache,
             indices["swa_indices"],
             indices["swa_lengths"],
             self.attn_sink,
