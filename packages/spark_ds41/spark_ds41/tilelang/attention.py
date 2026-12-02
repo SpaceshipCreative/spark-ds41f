@@ -199,11 +199,12 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
         from the configured page means the page holds a different number of
         tokens than the plans assume.
         """
+        base_swa = getattr(self, "_base_swa_cache_layer", self.swa_cache_layer)
         caches = [
             (
                 "SWA",
-                self.swa_cache_layer.kv_cache,
-                self.swa_cache_layer.block_size * 528,
+                base_swa.kv_cache,
+                base_swa.block_size * 528,
             ),
             *(
                 (

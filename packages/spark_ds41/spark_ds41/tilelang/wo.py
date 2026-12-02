@@ -39,6 +39,7 @@ from vllm.distributed import (
 from vllm.v1.worker.workspace import current_preallocated_workspace
 
 from spark_ds41.model import l2_prefetch
+from spark_ds41.model.loop import grouped_wo_a_lora_delta, lora_delta
 from . import prepare
 from .gemm import (
     SPLIT_FP8,
@@ -445,7 +446,8 @@ class TileLangWOProjection:
     def can_project_sp(self, sp_rows) -> bool:
         """Whether SP local WO-B shards are bound for ``sp_rows``."""
         return (
-            self.sp_shards is not None
+            not self._dsv41_lora_active
+            and self.sp_shards is not None
             and len(self.sp_shards) == sp_rows.world_size
             and 0 <= sp_rows.rank < sp_rows.world_size
         )
@@ -592,8 +594,6 @@ class TileLangWOProjection:
         partial_specs = self.a.partial_specs(rows)
         lora = self._dsv41_lora if self._dsv41_lora_active else None
         if lora is not None and (lora.wo_a is not None or lora.wo_b is not None):
-            from spark_ds41.model.loop import grouped_wo_a_lora_delta, lora_delta
-
             partials = (
                 _scratch(partial_specs, scratch)[0] if partial_specs else None
             )

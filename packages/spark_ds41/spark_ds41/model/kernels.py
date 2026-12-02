@@ -41,7 +41,11 @@ def moe_output_dtype() -> torch.dtype:
 
 
 def shared_expert_activation(
-    act_fn: nn.Module, width: int, *, mxfp8_output: bool = False
+    act_fn: nn.Module,
+    width: int,
+    *,
+    mxfp8_output: bool = False,
+    also_bf16: bool = False,
 ) -> nn.Module:
     """The shared expert's clamped SwiGLU on ``width``-wide gate and up halves,
     at the reference's FP32 product (one BF16 rounding) where vLLM's rounds
@@ -52,7 +56,10 @@ def shared_expert_activation(
         from spark_ds41.tilelang.activation import SiluAndMulClampFP32
 
         return SiluAndMulClampFP32(
-            act_fn.swiglu_limit, width, mxfp8_output=mxfp8_output
+            act_fn.swiglu_limit,
+            width,
+            mxfp8_output=mxfp8_output,
+            also_bf16=also_bf16,
         )
     return act_fn
 

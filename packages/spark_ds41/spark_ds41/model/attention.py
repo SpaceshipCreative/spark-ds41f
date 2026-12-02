@@ -39,6 +39,7 @@ from spark_ds41.direct_io.weight_transfer import copy_weight
 from spark_ds41.model import kernels, l2_prefetch, sp_prefill
 from spark_ds41.model.ced import ced_decoder_start
 from spark_ds41.model.compressor import DeepseekCompressor
+from spark_ds41.model.loop import lora_delta, paired_lora_deltas
 from spark_ds41.model.quant_config import Block32FP8LinearMethod
 from spark_ds41.model.sparse_mla import (
     SLOT_DTYPE,
@@ -810,7 +811,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
 
     def _owned_caches(self) -> list:
         """The cache layers this layer allocates: one per KV-cache group it joins."""
-        caches = [self.swa_cache_layer, *self.pass_swa_caches]
+        base_swa = getattr(self, "_base_swa_cache_layer", self.swa_cache_layer)
+        caches = [base_swa, *getattr(self, "pass_swa_caches", ())]
         if self.is_kv_source:
             caches.append(self)
         if self.indexer is not None and self.indexer.owns_k:
@@ -1549,7 +1551,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             q_cast = None
         return None, qr, kv, q_cast, index_weights, None, None
 
-    def _front(self, qr_kv, positions, sp_rows=None):
+    def _front(self, qr_kv, positions, sp_rows=None, *, swa_cache_layer=None):
         """The front after the fused projection in one launch (``tilelang.front``):
         the normalized q latent and its MXFP8 cast, and the normalized kv latent
         rotated, with its SWA record written. None where the separate kernels run:
@@ -1564,7 +1566,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict):
             return None
-        swa = self._query_metadata(metadata[self.swa_cache_layer.prefix])
+        swa_cache = (
+            self.swa_cache_layer if swa_cache_layer is None else swa_cache_layer
+        )
+        swa = self._query_metadata(metadata[swa_cache.prefix])
         qr = torch.empty(
             (rows, self.q_lora_rank), dtype=qr_kv.dtype, device=qr_kv.device
         )
@@ -1577,9 +1582,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             self.q_norm.variance_epsilon,
             positions,
             self.rotary_emb.cos_sin_cache,
-            self.swa_cache_layer.kv_cache,
+            swa_cache.kv_cache,
             swa.slot_mapping[:rows],
-            self.swa_cache_layer.block_size,
+            swa_cache.block_size,
             qr,
             q_cast.values,
             q_cast.scales,
@@ -1591,25 +1596,45 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         qr_kv, _ = self.fused_wqa_wkv(hidden_states)
         lora = self._dsv41_lora if self._dsv41_lora_active else None
         if lora is not None and (lora.wq_a is not None or lora.wkv is not None):
-            from spark_ds41.model.loop import lora_delta
-
-            qr_kv = qr_kv.clone()
-            if lora.wq_a is not None:
-                qr_kv[..., : self.q_lora_rank] += lora_delta(
+            wqa_wkv_a = getattr(lora, "wqa_wkv_a", None)
+            if (
+                wqa_wkv_a is not None
+                and lora.wq_a is not None
+                and lora.wkv is not None
+            ):
+                dq, dkv = paired_lora_deltas(
                     hidden_states,
-                    lora.wq_a[0],
+                    wqa_wkv_a,
+                    lora.wq_a[0].shape[1],
                     lora.wq_a[1],
-                    lora.scale,
-                    qr_kv.dtype,
-                )
-            if lora.wkv is not None:
-                qr_kv[..., self.q_lora_rank :] += lora_delta(
-                    hidden_states,
-                    lora.wkv[0],
                     lora.wkv[1],
                     lora.scale,
+                    lora.scale,
                     qr_kv.dtype,
                 )
+                qr_kv[..., : self.q_lora_rank].add_(dq)
+                qr_kv[..., self.q_lora_rank :].add_(dkv)
+            else:
+                if lora.wq_a is not None:
+                    qr_kv[..., : self.q_lora_rank].add_(
+                        lora_delta(
+                            hidden_states,
+                            lora.wq_a[0],
+                            lora.wq_a[1],
+                            lora.scale,
+                            qr_kv.dtype,
+                        )
+                    )
+                if lora.wkv is not None:
+                    qr_kv[..., self.q_lora_rank :].add_(
+                        lora_delta(
+                            hidden_states,
+                            lora.wkv[0],
+                            lora.wkv[1],
+                            lora.scale,
+                            qr_kv.dtype,
+                        )
+                    )
         return qr_kv
 
     def _wq_b_proj(
@@ -1619,9 +1644,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         active = self._dsv41_lora_active if lora_active is None else lora_active
         lora = self._dsv41_lora if active else None
         if lora is not None and lora.wq_b is not None:
-            from spark_ds41.model.loop import lora_delta
-
-            q = q + lora_delta(qr, lora.wq_b[0], lora.wq_b[1], lora.scale, q.dtype)
+            q.add_(lora_delta(qr, lora.wq_b[0], lora.wq_b[1], lora.scale, q.dtype))
         return q.view(rows, self.n_local_heads, 512)
 
     def _forward(self, positions, hidden_states):
@@ -1713,7 +1736,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             with kernels.mxfp8_inputs(gathered):
                 qr_kv = self._fused_wqa_wkv_proj(hidden_states)
             del gathered
-            front = self._front(qr_kv, positions)
+            front = self._front(
+                qr_kv, positions, swa_cache_layer=swa_cache_layer
+            )
             if front is None:
                 qr, kv = qr_kv.split((self.q_lora_rank, 512), dim=-1)
                 del qr_kv

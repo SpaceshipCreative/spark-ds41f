@@ -29,6 +29,7 @@ from spark_ds41.model.loop import (
     loop_cd,
     loop_state,
     lora_delta,
+    paired_lora_deltas,
     set_layer_loop_state,
 )
 
@@ -791,7 +792,11 @@ def test_deepseek_v4_model_looped_forward_gate0_and_swa_isolation(
                         a, b = self._dsv41_lora.wo_b
                         if torch.count_nonzero(b) > 0:
                             out = out + lora_delta(
-                                x[:, : a.shape[0]], a, b, 2.0, x.dtype
+                                x[:, : a.shape[0]],
+                                a,
+                                b,
+                                self._dsv41_lora.scale,
+                                x.dtype,
                             )
                     return out
 
@@ -811,7 +816,11 @@ def test_deepseek_v4_model_looped_forward_gate0_and_swa_isolation(
                         a, b = shexp._dsv41_lora.w2
                         if torch.count_nonzero(b) > 0:
                             out = out + lora_delta(
-                                x[:, : a.shape[0]], a, b, 2.0, x.dtype
+                                x[:, : a.shape[0]],
+                                a,
+                                b,
+                                shexp._dsv41_lora.scale,
+                                x.dtype,
                             )
                     return out
 
@@ -918,3 +927,509 @@ def test_deepseek_v4_model_looped_forward_gate0_and_swa_isolation(
     out_t2, aux_t2 = native.DeepseekV4Model.forward(t2_target, ids, positions, None)
     assert not torch.equal(out_t2, out_t1)
     assert len(aux_t2) == 2
+
+    # Late admission on a core layer must fire exactly once (final pass), never per pass.
+    from spark_ds41.worker.late_admission import LayerProgress
+
+    recorded: list[tuple[int, bool]] = []
+
+    class _FakeEvent:
+        def record(self) -> None:
+            recorded.append(
+                (
+                    len(t2_la.layers[2].attn.pass_swa_caches[0].writes),
+                    t2_la.layers[2].attn._dsv41_lora_active,
+                )
+            )
+
+        def synchronize(self) -> None:
+            pass
+
+    la_state = LoopState(
+        LoopRuntimeConfig(
+            loop_dir=str(bundle_dir),
+            depth=2,
+            zero=False,
+            cd_omega=0.0,
+            cd_ref="prev",
+            anchor_only=False,
+        ),
+        load_loop_bundle(bundle_dir, zero=False),
+    )
+    t2_la = make_target(la_state)
+    # Mark core_start's mHC as read-only for 3D pre to exercise zero-clone Pass 0.
+    t2_la.layers[2].mhc.readonly_3d_pre = True
+    progress = LayerProgress(t2_la, layer=2, event_factory=_FakeEvent)
+    out_t2_la, _ = native.DeepseekV4Model.forward(t2_la, ids, positions, None)
+    assert len(recorded) == 1
+    # Layer 2 pre-hook fired at start of Pass 1 (lora_active=True), not Pass 0.
+    assert recorded[0] == (0, True)
+    assert getattr(t2_la.layers[2], "_dsv41_skip_late_admission", False) is False
+    assert getattr(t2_la.layers[3], "_dsv41_loop_next_prefetch", False) is False
+    progress._handle.remove()
+    assert out_t2_la.shape == out_t1.shape
+
+
+def test_paired_lora_deltas_and_pow2_scale_folding(tmp_path: Path) -> None:
+    bundle_dir = _write_synthetic_sushi_bundle(
+        tmp_path / "pair_scale",
+        hidden=16,
+        q_lora_rank=8,
+        n_groups=4,
+        heads_per_group=1,
+        head_dim=4,
+        o_lora_rank=4,
+        shexp_inter=16,
+        lora_rank=4,
+        lora_scale=2.0,
+    )
+    bundle = load_loop_bundle(bundle_dir)
+    raw = bundle.core_lora[2]
+
+    # Verify BF16 host tensors stay valid in lora_delta/paired_lora_deltas/ShardedLayerLoRA.
+    raw_bf16 = LayerLoRA(
+        wq_a=(raw.wq_a[0].to(torch.bfloat16), raw.wq_a[1].to(torch.bfloat16)),
+        wkv=(raw.wkv[0].to(torch.bfloat16), raw.wkv[1].to(torch.bfloat16)),
+        wq_b=(raw.wq_b[0].to(torch.bfloat16), raw.wq_b[1].to(torch.bfloat16)),
+        wo_a=(raw.wo_a[0].to(torch.bfloat16), raw.wo_a[1].to(torch.bfloat16)),
+        wo_b=(raw.wo_b[0].to(torch.bfloat16), raw.wo_b[1].to(torch.bfloat16)),
+        w1=(raw.w1[0].to(torch.bfloat16), raw.w1[1].to(torch.bfloat16)),
+        w3=(raw.w3[0].to(torch.bfloat16), raw.w3[1].to(torch.bfloat16)),
+        w2=(raw.w2[0].to(torch.bfloat16), raw.w2[1].to(torch.bfloat16)),
+    )
+
+    sh_pow2 = ShardedLayerLoRA(
+        raw_bf16,
+        scale=2.0,
+        tp_rank=0,
+        tp_size=1,
+        local_groups=4,
+        padded_local_groups=4,
+        heads_per_group=1,
+        head_dim=4,
+        o_lora_rank=4,
+        shexp_local_inter=16,
+        device=torch.device("cpu"),
+    )
+    # Power-of-two scale 2.0 folds exactly into B; sh.scale becomes 1.0.
+    assert sh_pow2.raw_scale == 2.0
+    assert sh_pow2.scale == 1.0
+    assert sh_pow2.wqa_wkv_a is not None
+    assert sh_pow2.w13_a is not None
+    # Paired A tensors share storage with individual views (zero extra memory).
+    assert sh_pow2.wq_a[0].untyped_storage().data_ptr() == (
+        sh_pow2.wqa_wkv_a.untyped_storage().data_ptr()
+    )
+    assert sh_pow2.wkv[0].untyped_storage().data_ptr() == (
+        sh_pow2.wqa_wkv_a.untyped_storage().data_ptr()
+    )
+    assert sh_pow2.w1[0].untyped_storage().data_ptr() == (
+        sh_pow2.w13_a.untyped_storage().data_ptr()
+    )
+    assert sh_pow2.w3[0].untyped_storage().data_ptr() == (
+        sh_pow2.w13_a.untyped_storage().data_ptr()
+    )
+
+    g = torch.Generator().manual_seed(42)
+    x = torch.randn((5, 16), generator=g, dtype=torch.bfloat16)
+    dq_ref = lora_delta(x, raw_bf16.wq_a[0], raw_bf16.wq_a[1], 2.0, torch.float32)
+    dkv_ref = lora_delta(x, raw_bf16.wkv[0], raw_bf16.wkv[1], 2.0, torch.float32)
+    dq_pair, dkv_pair = paired_lora_deltas(
+        x,
+        sh_pow2.wqa_wkv_a,
+        sh_pow2.wq_a[0].shape[1],
+        sh_pow2.wq_a[1],
+        sh_pow2.wkv[1],
+        sh_pow2.scale,
+        sh_pow2.scale,
+        torch.float32,
+    )
+    assert torch.allclose(dq_pair, dq_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(dkv_pair, dkv_ref, atol=1e-5, rtol=1e-5)
+
+    # Non-power-of-two scale (1.5) must NOT fold into B.
+    sh_nonpow2 = ShardedLayerLoRA(
+        raw_bf16,
+        scale=1.5,
+        tp_rank=0,
+        tp_size=1,
+        local_groups=4,
+        padded_local_groups=4,
+        heads_per_group=1,
+        head_dim=4,
+        o_lora_rank=4,
+        shexp_local_inter=16,
+        device=torch.device("cpu"),
+    )
+    assert sh_nonpow2.raw_scale == 1.5
+    assert sh_nonpow2.scale == 1.5
+    d1_ref = lora_delta(x, raw_bf16.w1[0], raw_bf16.w1[1], 1.5, torch.float32)
+    d3_ref = lora_delta(x, raw_bf16.w3[0], raw_bf16.w3[1], 1.5, torch.float32)
+    d1_pair, d3_pair = paired_lora_deltas(
+        x,
+        sh_nonpow2.w13_a,
+        sh_nonpow2.w1[0].shape[1],
+        sh_nonpow2.w1[1],
+        sh_nonpow2.w3[1],
+        sh_nonpow2.scale,
+        sh_nonpow2.scale,
+        torch.float32,
+    )
+    assert torch.allclose(d1_pair, d1_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(d3_pair, d3_ref, atol=1e-5, rtol=1e-5)
+
+
+def test_bind_weights_releases_host_tensors(tmp_path: Path) -> None:
+    bundle_dir = _write_synthetic_sushi_bundle(
+        tmp_path / "release_host",
+        hidden=16,
+        q_lora_rank=8,
+        n_groups=2,
+        heads_per_group=1,
+        head_dim=8,
+        o_lora_rank=4,
+        shexp_inter=16,
+        lora_rank=4,
+    )
+    bundle = load_loop_bundle(bundle_dir)
+    state = LoopState(
+        LoopRuntimeConfig(
+            loop_dir=str(bundle_dir),
+            depth=2,
+            zero=False,
+            cd_omega=0.0,
+            cd_ref="prev",
+            anchor_only=False,
+        ),
+        bundle,
+    )
+    assert state.has_wo_lora(2) is True
+    assert state.has_shared_expert_lora(2) is True
+    assert state.has_wo_lora(0) is False
+
+    layers = []
+    for _ in range(6):
+        layers.append(
+            SimpleNamespace(
+                attn_norm=SimpleNamespace(weight=torch.ones(16, dtype=torch.bfloat16)),
+                attn=SimpleNamespace(
+                    n_local_groups=2,
+                    _padded_local_groups=2,
+                    _heads_per_group=1,
+                    n_local_heads=2,
+                    head_dim=8,
+                    o_lora_rank=4,
+                    _dsv41_lora=None,
+                    _wo_projection_weights=SimpleNamespace(_dsv41_lora=None),
+                ),
+                ffn=SimpleNamespace(
+                    shared_experts=SimpleNamespace(
+                        gate_up_proj=SimpleNamespace(output_size_per_partition=32),
+                        _dsv41_lora=None,
+                    )
+                ),
+            )
+        )
+    fake_model = SimpleNamespace(start_layer=0, end_layer=6, layers=layers)
+    state.bind_weights(fake_model)
+
+    assert state.weights_bound is True
+    assert len(state.entries) == 2
+    assert layers[2].attn._dsv41_lora is not None
+    assert layers[4].ffn.shared_experts._dsv41_lora is not None
+    # Host copies are released after device sharding, while metadata queries stay valid.
+    assert bundle.entries == {}
+    assert bundle.core_lora == {}
+    assert bundle.coda_lora == {}
+    assert state.has_wo_lora(2) is True
+    assert state.has_shared_expert_lora(4) is True
+
+
+def test_load_loop_bundle_rejects_bad_entry_shapes(tmp_path: Path) -> None:
+    bad_sushi = _write_synthetic_sushi_bundle(
+        tmp_path / "bad_sushi", hidden=16, hc_mult=4, entry_rank=4, passes=2
+    )
+    # Rewrite entry.safetensors with wrong `b` shape and updated sha256.
+    bad_et = {
+        "entry.p1.gs": torch.zeros((4, 16), dtype=torch.float32),
+        "entry.p1.gm": torch.zeros((4, 16), dtype=torch.float32),
+        "entry.p1.a": torch.zeros((32, 4), dtype=torch.float32),
+        "entry.p1.b": torch.zeros((4, 8), dtype=torch.float32),  # wrong D=8 != 16
+    }
+    entry_path = bad_sushi / "entry.safetensors"
+    save_safetensors(bad_et, str(entry_path))
+    meta = json.loads((bad_sushi / "loop.json").read_text())
+    meta["entry_sha256"] = hashlib.sha256(entry_path.read_bytes()).hexdigest()
+    (bad_sushi / "loop.json").write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="entry p1.b shape"):
+        load_loop_bundle(bad_sushi)
+
+    # Trainer format with mismatched gm shape.
+    bad_trainer = tmp_path / "bad_trainer"
+    bad_trainer.mkdir()
+    (bad_trainer / "loop_config.json").write_text(
+        json.dumps(
+            {
+                "spec": {
+                    "core_start": 2,
+                    "core_end": 4,
+                    "passes": 2,
+                    "lora_mode": "stem",
+                    "lora_rank": 4,
+                },
+                "training": {"cfg": {"scale": 2.0, "control": False}},
+            }
+        )
+    )
+    save_safetensors(
+        {
+            "loop.entry.p1.gs": torch.zeros((4, 16), dtype=torch.float32),
+            "loop.entry.p1.gm": torch.zeros((2, 16), dtype=torch.float32),
+            "loop.entry.p1.a": torch.zeros((32, 4), dtype=torch.float32),
+            "loop.entry.p1.b": torch.zeros((4, 16), dtype=torch.float32),
+        },
+        str(bad_trainer / "loop.safetensors"),
+    )
+    with pytest.raises(ValueError, match="entry p1.gm shape"):
+        load_loop_bundle(bad_trainer)
+
+
+def test_shared_mlp_keeps_mxfp8_input_when_lora_active(monkeypatch) -> None:
+    import contextlib
+
+    import spark_ds41.model.moe as moe_mod
+
+    g = torch.Generator().manual_seed(55)
+    t_rows, hidden, inter, rank = 4, 16, 8, 4
+    x = torch.randn((t_rows, hidden), generator=g, dtype=torch.bfloat16)
+    w_gu = torch.randn((2 * inter, hidden), generator=g, dtype=torch.bfloat16) * 0.1
+    w_dn = torch.randn((hidden, inter), generator=g, dtype=torch.bfloat16) * 0.1
+
+    raw = LayerLoRA(
+        w1=(
+            torch.randn((hidden, rank), generator=g, dtype=torch.float32) * 0.1,
+            torch.randn((rank, inter), generator=g, dtype=torch.float32) * 0.1,
+        ),
+        w3=(
+            torch.randn((hidden, rank), generator=g, dtype=torch.float32) * 0.1,
+            torch.randn((rank, inter), generator=g, dtype=torch.float32) * 0.1,
+        ),
+        w2=(
+            torch.randn((inter, rank), generator=g, dtype=torch.float32) * 0.1,
+            torch.randn((rank, hidden), generator=g, dtype=torch.float32) * 0.1,
+        ),
+    )
+    sh = ShardedLayerLoRA(
+        raw,
+        scale=2.0,
+        tp_rank=0,
+        tp_size=1,
+        local_groups=0,
+        padded_local_groups=0,
+        heads_per_group=1,
+        head_dim=8,
+        o_lora_rank=4,
+        shexp_local_inter=inter,
+        device=torch.device("cpu"),
+    )
+
+    events: list[str] = []
+    provided_stack: list[object] = []
+
+    def fake_cast_mxfp8(rows: torch.Tensor):
+        events.append("cast_mxfp8")
+        return SimpleNamespace(rows=rows)
+
+    @contextlib.contextmanager
+    def fake_provide_mxfp8(rows_obj):
+        events.append("provide_mxfp8_enter")
+        provided_stack.append(rows_obj)
+        try:
+            yield
+        finally:
+            provided_stack.pop()
+
+    monkeypatch.setattr(
+        moe_mod,
+        "_tilelang_mxfp8_helpers",
+        lambda: (fake_cast_mxfp8, fake_provide_mxfp8),
+    )
+
+    def act_bf16(gu: torch.Tensor) -> torch.Tensor:
+        events.append("act_bf16")
+        gate, up = gu[..., :inter].float(), gu[..., inter:].float()
+        return (torch.nn.functional.silu(gate) * up).to(torch.bfloat16)
+
+    def act_mxfp8(gu: torch.Tensor):
+        events.append("act_forward_mxfp8")
+        return SimpleNamespace(rows=act_bf16(gu))
+
+    class _DownProj:
+        tilelang_mxfp8_input = True
+        reduce_results = False
+
+        def __call__(self, inp: torch.Tensor):
+            # Enforce the no-workspace-race contract: down_proj must receive a provided cast!
+            assert provided_stack and provided_stack[-1].rows is inp
+            return torch.matmul(inp.float(), w_dn.float().t()).to(torch.bfloat16), None
+
+    mlp = SimpleNamespace(
+        gate_up_proj=lambda inp: (
+            torch.matmul(inp.float(), w_gu.float().t()).to(torch.bfloat16),
+            None,
+        ),
+        act_fn=SimpleNamespace(__call__=act_bf16, forward_mxfp8=act_mxfp8),
+        down_proj=_DownProj(),
+        _dsv41_lora=sh,
+        _dsv41_lora_active=False,
+    )
+    # Make SimpleNamespace callable via a small wrapper class.
+    class _Act:
+        def __call__(self, gu):
+            return act_bf16(gu)
+
+        def forward_mxfp8(self, gu):
+            return act_mxfp8(gu)
+
+    mlp.act_fn = _Act()
+
+    # Pass 0 (LoRA off): fused forward_mxfp8 -> provide_mxfp8 -> down_proj, no cast_mxfp8.
+    out_p0 = moe_mod.DeepseekV4MLP.forward(mlp, x)
+    assert events == ["act_forward_mxfp8", "act_bf16", "provide_mxfp8_enter"]
+
+    # Pass 1 (LoRA on): BF16 act -> cast_mxfp8 -> provide_mxfp8 -> down_proj + w2 delta.
+    events.clear()
+    mlp._dsv41_lora_active = True
+    out_p1 = moe_mod.DeepseekV4MLP.forward(mlp, x)
+    assert events == ["act_bf16", "cast_mxfp8", "provide_mxfp8_enter"]
+
+    # Numerical check against reference.
+    gu_ref = torch.matmul(x.float(), w_gu.float().t()).to(torch.bfloat16)
+    gu_ref[:, :inter] += lora_delta(x, raw.w1[0], raw.w1[1], 2.0, torch.bfloat16)
+    gu_ref[:, inter:] += lora_delta(x, raw.w3[0], raw.w3[1], 2.0, torch.bfloat16)
+    act_ref = (
+        torch.nn.functional.silu(gu_ref[:, :inter].float()) * gu_ref[:, inter:].float()
+    ).to(torch.bfloat16)
+    out_ref = torch.matmul(act_ref.float(), w_dn.float().t()).to(torch.bfloat16)
+    out_ref = out_ref + lora_delta(act_ref, raw.w2[0], raw.w2[1], 2.0, torch.bfloat16)
+    assert torch.allclose(out_p1.float(), out_ref.float(), atol=1e-2, rtol=1e-2)
+    assert not torch.equal(out_p1, out_p0)
+
+
+def test_build_l2_prefetch_dispatches_loop_next_on_non_final_pass(monkeypatch) -> None:
+    import spark_ds41.model.model as native
+
+    issued: list[tuple[str, int]] = []
+
+    class _Plan:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def describe(self) -> str:
+            return self.tag
+
+    monkeypatch.setattr(native.l2_prefetch, "make_wo_plan", lambda segs, dev: _Plan("wo"))
+    monkeypatch.setattr(
+        native.l2_prefetch,
+        "param_segments",
+        lambda name, mod, attrs: [f"{name}:{getattr(mod, 'tag', 'x')}"],
+    )
+    monkeypatch.setattr(
+        native.l2_prefetch,
+        "linear_segments",
+        lambda name, mod: [f"{name}:{getattr(mod, 'tag', 'x')}"],
+    )
+    monkeypatch.setattr(
+        native.l2_prefetch,
+        "make_plan",
+        lambda segs, budget, dev: _Plan(segs[0]),
+    )
+    monkeypatch.setattr(
+        native.l2_prefetch,
+        "issue",
+        lambda plan, n: issued.append((plan.tag, n)),
+    )
+
+    def make_layer(tag: str):
+        return SimpleNamespace(
+            tag=tag,
+            hc_attn_fn=torch.ones(1),
+            attn_norm=SimpleNamespace(tag=tag, weight=torch.ones(1)),
+            ffn_norm=SimpleNamespace(tag=tag, weight=torch.ones(1)),
+            engram=None,
+            attn=SimpleNamespace(
+                _wo_projection_weights=SimpleNamespace(l2_segments=lambda: ["wo"]),
+                fused_wqa_wkv=SimpleNamespace(tag=tag),
+                wq_b=SimpleNamespace(tag=tag),
+                indexer=None,
+                compressor=None,
+                _l2pf_wo=None,
+                _l2pf_comp=None,
+                _l2pf_ffn=None,
+            ),
+            ffn=SimpleNamespace(
+                gate=SimpleNamespace(tag=tag),
+                shared_experts=None,
+                experts=SimpleNamespace(),
+            ),
+        )
+
+    l35 = make_layer("L35")
+    l36 = make_layer("L36")
+    l24 = make_layer("L24")
+    summary = native.DeepseekV4DecoderLayer.build_l2_prefetch(l35, l36, loop_nxt=l24)
+    assert "LOOP_NEXT mhc:L24" in summary
+
+    hook = l35.ffn.experts._l2_prefetch_pre_reduce_hook
+    l35._dsv41_loop_next_prefetch = True
+    hook(16)
+    l35._dsv41_loop_next_prefetch = False
+    hook(16)
+    assert issued == [("mhc:L24", 16), ("mhc:L36", 16)]
+
+
+def test_wo_can_project_sp_false_when_lora_active() -> None:
+    try:
+        from spark_ds41.tilelang.wo import TileLangWOProjection
+    except ImportError:
+        pytest.skip("tilelang not installed on host")
+    sp_rows = SimpleNamespace(world_size=4, rank=0)
+    fake = SimpleNamespace(
+        sp_shards=(object(), object(), object(), object()),
+        _dsv41_lora_active=False,
+    )
+    assert TileLangWOProjection.can_project_sp(fake, sp_rows) is True
+    fake._dsv41_lora_active = True
+    assert TileLangWOProjection.can_project_sp(fake, sp_rows) is False
+
+
+def test_silu_clamp_also_bf16_declares_both_kernels_and_warms_casts(
+    monkeypatch,
+) -> None:
+    try:
+        import spark_ds41.tilelang.activation as act_mod
+        import spark_ds41.tilelang.linear as linear_mod
+        import spark_ds41.tilelang.prepare as prepare_mod
+    except ImportError:
+        pytest.skip("tilelang not installed on host")
+
+    declared: list[tuple[list, object, object]] = []
+    warmed: list[int] = []
+
+    monkeypatch.setattr(
+        prepare_mod,
+        "declare",
+        lambda calls, bind=None, warm=None: declared.append((calls(), bind, warm)),
+    )
+    monkeypatch.setattr(linear_mod, "_warm_casts", lambda w: warmed.append(w))
+
+    act = act_mod.SiluAndMulClampFP32(7.0, width=576, mxfp8_output=True, also_bf16=True)
+    act.declare_kernels()
+    assert len(declared) == 1
+    calls, _bind, warm = declared[0]
+    fns = [c[0] for c in calls]
+    assert act_mod.swiglu_clamp_cast_kernel in fns
+    assert act_mod.swiglu_clamp_kernel in fns
+    assert callable(warm)
+    warm()
+    assert warmed == [576]

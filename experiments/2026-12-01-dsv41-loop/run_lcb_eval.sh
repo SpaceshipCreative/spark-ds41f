@@ -107,4 +107,4 @@ exec python3 "${LCB_SCRIPT}" \
   --arm "${ARM}" \
   --concurrency "${CONCURRENCY}" \
   --out "${OUT_DIR}" \
-  "${EXTRA_ARGS[@]}"
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

@@ -88,6 +88,19 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
+from spark_ds41.model.loop import lora_delta, paired_lora_deltas
+
+_TILELANG_MXFP8_HELPERS: tuple[Callable, Callable] | None = None
+
+
+def _tilelang_mxfp8_helpers() -> tuple[Callable, Callable]:
+    global _TILELANG_MXFP8_HELPERS
+    if _TILELANG_MXFP8_HELPERS is None:
+        from spark_ds41.tilelang.linear import cast_mxfp8, provide_mxfp8
+
+        _TILELANG_MXFP8_HELPERS = (cast_mxfp8, provide_mxfp8)
+    return _TILELANG_MXFP8_HELPERS
+
 
 MEGA_MOE_BACKENDS = frozenset()
 def is_fi_moe_ep_backend(x): return False
@@ -160,35 +173,70 @@ class DeepseekV4MLP(nn.Module):
         if lora is not None and (
             lora.w1 is not None or lora.w3 is not None or lora.w2 is not None
         ):
-            from spark_ds41.model.loop import lora_delta
-
             if lora.w1 is not None or lora.w3 is not None:
                 inter_local = gate_up.shape[-1] // 2
-                gate_up = gate_up.clone()
-                if lora.w1 is not None:
-                    gate_up[..., :inter_local] += lora_delta(
-                        x, lora.w1[0], lora.w1[1], lora.scale, gate_up.dtype
+                w13_a = getattr(lora, "w13_a", None)
+                if (
+                    w13_a is not None
+                    and lora.w1 is not None
+                    and lora.w3 is not None
+                ):
+                    d1, d3 = paired_lora_deltas(
+                        x,
+                        w13_a,
+                        lora.w1[0].shape[1],
+                        lora.w1[1],
+                        lora.w3[1],
+                        lora.scale,
+                        lora.scale,
+                        gate_up.dtype,
                     )
-                if lora.w3 is not None:
-                    gate_up[..., inter_local:] += lora_delta(
-                        x, lora.w3[0], lora.w3[1], lora.scale, gate_up.dtype
-                    )
+                    gate_up[..., :inter_local].add_(d1)
+                    gate_up[..., inter_local:].add_(d3)
+                else:
+                    if lora.w1 is not None:
+                        gate_up[..., :inter_local].add_(
+                            lora_delta(
+                                x, lora.w1[0], lora.w1[1], lora.scale, gate_up.dtype
+                            )
+                        )
+                    if lora.w3 is not None:
+                        gate_up[..., inter_local:].add_(
+                            lora_delta(
+                                x, lora.w3[0], lora.w3[1], lora.scale, gate_up.dtype
+                            )
+                        )
+            forward_mxfp8 = getattr(self.act_fn, "forward_mxfp8", None)
+            use_mxfp8 = getattr(self.down_proj, "tilelang_mxfp8_input", False)
+            if lora.w2 is None and forward_mxfp8 is not None and use_mxfp8:
+                _, provide_mxfp8 = _tilelang_mxfp8_helpers()
+                act_q = forward_mxfp8(gate_up)
+                with provide_mxfp8(act_q):
+                    out, _ = self.down_proj(act_q.rows)
+                return out.view(*gate_up.shape[:-1], out.shape[-1])
             act = self.act_fn(gate_up)
-            out, _ = self.down_proj(act)
+            if use_mxfp8:
+                cast_mxfp8, provide_mxfp8 = _tilelang_mxfp8_helpers()
+                act_flat = act.reshape(-1, act.shape[-1]).contiguous()
+                act_q = cast_mxfp8(act_flat)
+                with provide_mxfp8(act_q):
+                    out, _ = self.down_proj(act_q.rows)
+                out = out.view(*act.shape[:-1], out.shape[-1])
+            else:
+                out, _ = self.down_proj(act)
             if lora.w2 is not None:
                 d = lora_delta(act, lora.w2[0], lora.w2[1], lora.scale, out.dtype)
                 if getattr(self.down_proj, "reduce_results", False) and (
                     get_tensor_model_parallel_world_size() > 1
                 ):
                     d = tensor_model_parallel_all_reduce(d)
-                out = out + d
+                out.add_(d)
             return out
         forward_mxfp8 = getattr(self.act_fn, "forward_mxfp8", None)
         if forward_mxfp8 is not None and getattr(
             self.down_proj, "tilelang_mxfp8_input", False
         ):
-            from spark_ds41.tilelang.linear import provide_mxfp8
-
+            _, provide_mxfp8 = _tilelang_mxfp8_helpers()
             act_q = forward_mxfp8(gate_up)
             with provide_mxfp8(act_q):
                 out, _ = self.down_proj(act_q.rows)

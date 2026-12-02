@@ -188,12 +188,14 @@ class DeepseekV4DecoderLayer(nn.Module):
         if shared is not None:
             shared_width = shared.gate_up_proj.output_size_per_partition // 2
             shared_mxfp8 = (
-                not has_shared_expert_lora
-                and shared_width % 32 == 0
+                shared_width % 32 == 0
                 and kernels.is_native_linear_method(shared.down_proj.quant_method)
             )
             shared.act_fn = kernels.shared_expert_activation(
-                shared.act_fn, shared_width, mxfp8_output=shared_mxfp8
+                shared.act_fn,
+                shared_width,
+                mxfp8_output=shared_mxfp8,
+                also_bf16=shared_mxfp8 and has_shared_expert_lora,
             )
             if (
                 getattr(
@@ -287,7 +289,12 @@ class DeepseekV4DecoderLayer(nn.Module):
         hidden_size = self.hidden_size
         prepare.declare(warm=lambda: _warm_casts(hidden_size))
 
-    def build_l2_prefetch(self, nxt: "DeepseekV4DecoderLayer | None") -> str:
+    def build_l2_prefetch(
+        self,
+        nxt: "DeepseekV4DecoderLayer | None",
+        *,
+        loop_nxt: "DeepseekV4DecoderLayer | None" = None,
+    ) -> str:
         """Install this layer's L2 prefetch windows; see ``l2_prefetch``."""
         attn, device = self.attn, self.hc_attn_fn.device
         # The WO projection names the bytes it reads.
@@ -309,24 +316,31 @@ class DeepseekV4DecoderLayer(nn.Module):
                 "compressor", attn.compressor.fused_wkv_wgate
             )
             attn._l2pf_comp = l2_prefetch.make_wo_plan(comp, device)
-        plan_next = None
-        if nxt is not None:
+
+        def _make_next_plan(target: "DeepseekV4DecoderLayer"):
             segments = l2_prefetch.param_segments(
                 "mhc",
-                nxt,
+                target,
                 ("hc_attn_fn_broadcast", "hc_attn_fn", "hc_attn_scale", "hc_attn_base"),
             )
             segments += l2_prefetch.param_segments(
-                "attn_norm", nxt.attn_norm, ("weight",)
+                "attn_norm", target.attn_norm, ("weight",)
             )
-            segments += l2_prefetch.linear_segments("wqa_wkv", nxt.attn.fused_wqa_wkv)
-            segments += l2_prefetch.linear_segments("wq_b", nxt.attn.wq_b)
-            indexer = getattr(nxt.attn, "indexer", None)
+            segments += l2_prefetch.linear_segments("wqa_wkv", target.attn.fused_wqa_wkv)
+            segments += l2_prefetch.linear_segments("wq_b", target.attn.wq_b)
+            indexer = getattr(target.attn, "indexer", None)
             for name in ("wq_b", "weights_proj"):
                 segments += l2_prefetch.linear_segments(
                     f"indexer.{name}", getattr(indexer, name, None)
                 )
-            plan_next = l2_prefetch.make_plan(segments, l2_prefetch.BUDGET_NEXT, device)
+            return l2_prefetch.make_plan(segments, l2_prefetch.BUDGET_NEXT, device)
+
+        plan_next = _make_next_plan(nxt) if nxt is not None else None
+        plan_loop_next = (
+            _make_next_plan(loop_nxt)
+            if loop_nxt is not None and getattr(loop_nxt, "engram", None) is None
+            else None
+        )
         plan_engram = None
         engram = getattr(nxt, "engram", None)
         if plan_next is not None and engram is not None:
@@ -343,21 +357,44 @@ class DeepseekV4DecoderLayer(nn.Module):
                 lambda n, p=plan_next: l2_prefetch.issue(p, n)
             )
         hooked = plan_engram if plan_engram is not None else plan_next
-        if hooked is not None:
+        if plan_loop_next is not None:
+            def _pre_reduce_prefetch(
+                n,
+                layer=self,
+                p_default=hooked,
+                p_loop=plan_loop_next,
+            ):
+                plan = (
+                    p_loop
+                    if getattr(layer, "_dsv41_loop_next_prefetch", False)
+                    else p_default
+                )
+                if plan is not None:
+                    l2_prefetch.issue(plan, n)
+
+            object.__setattr__(
+                self.ffn.experts,
+                "_l2_prefetch_pre_reduce_hook",
+                _pre_reduce_prefetch,
+            )
+        elif hooked is not None:
             object.__setattr__(
                 self.ffn.experts,
                 "_l2_prefetch_pre_reduce_hook",
                 lambda n, p=hooked: l2_prefetch.issue(p, n),
             )
+        summary_plans = [
+            ("WO", attn._l2pf_wo),
+            ("COMP", attn._l2pf_comp),
+            ("FFN", attn._l2pf_ffn),
+            ("NEXT", plan_next),
+            ("ENGRAM", plan_engram),
+        ]
+        if plan_loop_next is not None:
+            summary_plans.append(("LOOP_NEXT", plan_loop_next))
         return " | ".join(
             f"{label} {plan.describe() if plan else '-'}"
-            for label, plan in (
-                ("WO", attn._l2pf_wo),
-                ("COMP", attn._l2pf_comp),
-                ("FFN", attn._l2pf_ffn),
-                ("NEXT", plan_next),
-                ("ENGRAM", plan_engram),
-            )
+            for label, plan in summary_plans
         )
 
     def forward(
@@ -546,7 +583,12 @@ class DeepseekV4DecoderLayer(nn.Module):
         return x, residual, post_mix, res_mix, ffn_pre
 
 
-def build_l2_prefetch_plans(layers: list, first_layer: int = 0) -> bool:
+def build_l2_prefetch_plans(
+    layers: list,
+    first_layer: int = 0,
+    *,
+    loop_edges: dict[int, int] | None = None,
+) -> bool:
     """Install L2 prefetch windows on consecutive decoder layers.
 
     Plans own device tables, so they are built on an eager pass before any
@@ -561,8 +603,15 @@ def build_l2_prefetch_plans(layers: list, first_layer: int = 0) -> bool:
         return True
     for index, layer in enumerate(layers):
         nxt = layers[index + 1] if index + 1 < len(layers) else None
-        summary = layer.build_l2_prefetch(nxt)
-        if index in (0, len(layers) - 1):
+        loop_nxt = None
+        if loop_edges is not None:
+            target_lid = loop_edges.get(first_layer + index)
+            if target_lid is not None:
+                rel = target_lid - first_layer
+                if 0 <= rel < len(layers):
+                    loop_nxt = layers[rel]
+        summary = layer.build_l2_prefetch(nxt, loop_nxt=loop_nxt)
+        if index in (0, len(layers) - 1) or loop_nxt is not None:
             logger.info("[l2_prefetch] layer %d %s", first_layer + index, summary)
     return True
 
@@ -1030,7 +1079,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
     def _build_l2_prefetch(self) -> None:
         layers = list(islice(self.layers, self.start_layer, self.end_layer))
-        self._l2pf_ready = build_l2_prefetch_plans(layers, self.start_layer)
+        loop = getattr(self, "loop", None)
+        loop_edges = None
+        if (
+            loop is not None
+            and loop.depth > 1
+            and self.start_layer <= loop.core_start
+            and self.end_layer >= loop.core_end
+        ):
+            loop_edges = {loop.core_end - 1: loop.core_start}
+        self._l2pf_ready = build_l2_prefetch_plans(
+            layers, self.start_layer, loop_edges=loop_edges
+        )
 
     def bind_loop_weights(self) -> None:
         loop = getattr(self, "loop", None)
@@ -1436,6 +1496,15 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 ):
                     saved_topk = topk_buf[: positions.shape[0]].clone()
 
+                first_core = self.layers[loop.core_start]
+                anchor_readonly = (
+                    getattr(first_core, "engram", None) is None
+                    and getattr(
+                        getattr(first_core, "mhc", None),
+                        "readonly_3d_pre",
+                        False,
+                    )
+                )
                 s_first: torch.Tensor | None = None
                 s_prev: torch.Tensor | None = None
                 s_curr: torch.Tensor | None = None
@@ -1448,17 +1517,20 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             and topk_buf is not None
                         ):
                             topk_buf[: positions.shape[0]].copy_(saved_topk)
+                        is_final_pass = p == loop.depth - 1
                         if p == 0:
                             pass_in = (
-                                anchor_h.clone() if loop.depth > 1 else anchor_h
+                                anchor_h
+                                if anchor_readonly or loop.depth == 1
+                                else anchor_h.clone()
                             )
                         else:
                             ew = loop.entries[min(p, loop.bundle.passes - 1)]
                             if ew.is_zero:
                                 pass_in = (
-                                    anchor_h.clone()
-                                    if p + 1 < loop.depth
-                                    else anchor_h
+                                    anchor_h
+                                    if anchor_readonly or is_final_pass
+                                    else anchor_h.clone()
                                 )
                             else:
                                 assert s_curr is not None
@@ -1474,12 +1546,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         lora_on = (p >= 1) or loop.bundle.control
                         for lid in range(loop.core_start, loop.core_end):
                             set_layer_loop_state(
-                                self.layers[lid], pass_idx=p, lora_active=lora_on
+                                self.layers[lid],
+                                pass_idx=p,
+                                lora_active=lora_on,
+                                skip_late_admission=not is_final_pass,
                             )
+                        self.layers[
+                            loop.core_end - 1
+                        ]._dsv41_loop_next_prefetch = not is_final_pass
                         hidden_states = pass_in
                         pre_mix = anchor_pre
                         post_mix = res_mix = residual = None
-                        is_final_pass = p == loop.depth - 1
                         for idx in range(loop.core_start, loop.core_end):
                             layer = self.layers[idx]
                             done, early = _step_layer(
@@ -1505,8 +1582,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 finally:
                     for lid in range(loop.core_start, loop.core_end):
                         set_layer_loop_state(
-                            self.layers[lid], pass_idx=0, lora_active=False
+                            self.layers[lid],
+                            pass_idx=0,
+                            lora_active=False,
+                            skip_late_admission=False,
                         )
+                    self.layers[loop.core_end - 1]._dsv41_loop_next_prefetch = False
 
                 assert s_curr is not None and s_pre_curr is not None
                 coda_in = s_curr

@@ -1776,6 +1776,7 @@ class TileKernelsMHC(nn.Module):
 
     supports_fused_aux = True
     supports_async_sinkhorn = True
+    readonly_3d_pre = True
 
     def __init__(self, config):
         super().__init__()

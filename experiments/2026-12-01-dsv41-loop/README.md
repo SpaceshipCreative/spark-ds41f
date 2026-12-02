@@ -23,25 +23,40 @@ Evaluate native recurrent-depth stem looping and `LoopCD-Hidden` contrast inside
 - `packages/spark_ds41/spark_ds41/model/loop.py`:
   - `LoopRuntimeConfig.from_env()` (`DSV41_LOOP_*` and `SPARK_DS41F_LOOP_*`),
   - fail-closed `sushi-dsv41-loop-v1` / trainer bundle loader verifying
-    `entry_sha256` and `core` / `coda` `adapter_sha256`,
-  - FP32 `entry_apply`, `loop_cd`, `lora_delta`, and `grouped_wo_a_lora_delta`,
+    streaming `entry_sha256` and `core` / `coda` `adapter_sha256` plus entry
+    tensor shapes,
+  - FP32 `entry_apply`, `loop_cd`, `lora_delta`, `paired_lora_deltas`, and
+    `grouped_wo_a_lora_delta`,
   - `ShardedLayerLoRA` supporting both even TP group splits (`TP=1, 2, 4, 8`) and
     asymmetric trimmed group splits (`TP=3` rank 2 `[6:8]`, `TP=6` zero-group
-    trailing ranks).
+    trailing ranks), pairing `wq_a`/`wkv` and `w1`/`w3` `A` projections, exact
+    power-of-two scale pre-folding into `B`, and releasing host tensors after
+    device binding.
 - `packages/spark_ds41/spark_ds41/tilelang/wo.py`:
   - declares `fp8w_bf16_gemm` + `splitk_reduce` (`forward_bf16`) and warms
     `per_token_cast` on `wo_b` when `has_lora=True`, keeping the 4-shard FP32
-    accumulation order identical to `fp8w_bf16_gemm_cast` / `splitk_reduce_cast`.
+    accumulation order identical to `fp8w_bf16_gemm_cast` / `splitk_reduce_cast`,
+  - disables `can_project_sp` whenever WO LoRA is active.
 - `packages/spark_ds41/spark_ds41/model/attention.py` and `tilelang/attention.py`:
   - registers `swa_cache.pass{1..T-1}` `_Cache` modules on core layers `[24, 36)`
-    and passes the active `swa_cache_layer` explicitly across
+    and passes the active `swa_cache_layer` explicitly into `_front` and across
     `@eager_break_during_capture` boundaries (`_cache_context_kv`, `forward_mqa`),
-  - applies `wq_a` / `wkv` deltas before `_front` and `wq_b` delta before RoPE.
-- `packages/spark_ds41/spark_ds41/model/moe.py` and `model/model.py`:
-  - disables `shared_mxfp8` on adapted layers so BF16 SwiGLU feeds `w2` LoRA,
+  - applies fused `wq_a`/`wkv` deltas in-place before `_front` and `wq_b` delta
+    in-place before RoPE.
+- `packages/spark_ds41/spark_ds41/tilelang/activation.py`, `model/moe.py`,
+  `model/model.py`, and `worker/late_admission.py`:
+  - keeps `shared_mxfp8=True` (`down_proj.tilelang_mxfp8_input=True`) on adapted
+    layers so `shared_experts` on `aux_stream` never borrows vLLM's shared
+    workspace concurrently with routed MoE on `main_stream`; declares both fused
+    and BF16 SwiGLU kernels plus `per_token_cast` warmup so Pass 0 runs fused
+    `forward_mxfp8` while adapted passes materialize BF16 `act` for `w2` LoRA
+    and hand `cast_mxfp8(act)` via `provide_mxfp8`,
   - suppresses `mhc.pre(..., write_bf16=False)` when attention LoRA is active,
   - runs prelude `[0, 24)` -> `T` core passes `[24, 36)` -> `LoopCD-Hidden` ->
-    coda `[36, 40)` while capturing `aux_hidden_states` only on the final pass.
+    coda `[36, 40)` while skipping redundant `anchor_h.clone()` under read-only
+    `TileKernelsMHC.pre`, firing `LayerProgress` late admission and
+    `aux_hidden_states` capture only on the final pass, and prefetching `L24`
+    from `L35`'s pre-reduce L2 prefetch hook on non-final loop-back passes.
 
 ## Staging the Adapter on Spark Nodes
 

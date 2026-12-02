@@ -221,6 +221,22 @@ def loop_cd(
     return out.to(final.dtype)
 
 
+def _is_exact_pow2_scale(scale: float) -> bool:
+    return math.isfinite(scale) and scale > 0.0 and math.frexp(scale)[0] == 0.5
+
+
+def _can_fold_pow2_scale(tensors: list[torch.Tensor], scale: float) -> bool:
+    if not _is_exact_pow2_scale(scale):
+        return False
+    if scale == 1.0:
+        return True
+    for t in tensors:
+        scaled = t * scale
+        if not (torch.isfinite(scaled).all() and torch.equal(scaled / scale, t)):
+            return False
+    return True
+
+
 def lora_delta(
     x: torch.Tensor,
     a: torch.Tensor,
@@ -229,8 +245,41 @@ def lora_delta(
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Compute ``(scale * ((x_f32 @ a) @ b)).to(out_dtype)`` in FP32."""
+    if a.dtype != torch.float32:
+        a = a.to(torch.float32)
+    if b.dtype != torch.float32:
+        b = b.to(torch.float32)
     z = torch.matmul(torch.matmul(x.to(torch.float32), a), b)
-    return (z * float(scale)).to(out_dtype)
+    if scale != 1.0:
+        z = z * float(scale)
+    return z.to(out_dtype)
+
+
+def paired_lora_deltas(
+    x: torch.Tensor,
+    a_cat: torch.Tensor,
+    split_r: int,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    scale0: float,
+    scale1: float,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute two LoRA deltas sharing input ``x`` with one FP32 cast and one A GEMM."""
+    if a_cat.dtype != torch.float32:
+        a_cat = a_cat.to(torch.float32)
+    if b0.dtype != torch.float32:
+        b0 = b0.to(torch.float32)
+    if b1.dtype != torch.float32:
+        b1 = b1.to(torch.float32)
+    mid = torch.matmul(x.to(torch.float32), a_cat)
+    z0 = torch.matmul(mid[..., :split_r], b0)
+    z1 = torch.matmul(mid[..., split_r:], b1)
+    if scale0 != 1.0:
+        z0 = z0 * float(scale0)
+    if scale1 != 1.0:
+        z1 = z1 * float(scale1)
+    return z0.to(out_dtype), z1.to(out_dtype)
 
 
 def grouped_wo_a_lora_delta(
@@ -249,11 +298,17 @@ def grouped_wo_a_lora_delta(
     Returns:
         ``[T, G_local, group_out]`` in ``out_dtype``.
     """
+    if a_groups.dtype != torch.float32:
+        a_groups = a_groups.to(torch.float32)
+    if b_groups.dtype != torch.float32:
+        b_groups = b_groups.to(torch.float32)
     xf = x_groups.to(torch.float32)
     xt = xf.transpose(0, 1)
     mid = torch.bmm(xt, a_groups)
-    out = torch.bmm(mid, b_groups)
-    return (out.transpose(0, 1) * float(scale)).to(out_dtype)
+    out = torch.bmm(mid, b_groups).transpose(0, 1)
+    if scale != 1.0:
+        out = out * float(scale)
+    return out.to(out_dtype)
 
 
 def pad_and_slice_column(
@@ -329,8 +384,10 @@ class WorkspaceEntryWeights:
 
 @dataclass
 class LayerLoRA:
-    """Per-layer LoRA tensors in trainer layout (``A: [in, r]``, ``B: [r, out]``, FP32).
+    """Per-layer LoRA tensors in trainer layout (``A: [in, r]``, ``B: [r, out]``).
 
+    Raw host tensors keep their checkpoint dtype until ``ShardedLayerLoRA``
+    slices and promotes each rank's shard to FP32 on the target device.
     ``wo_a`` stores stacked ``[n_groups, 4096, r]`` and ``[n_groups, r, 1024]``.
     """
 
@@ -427,14 +484,47 @@ class LoopAdapterBundle:
         )
 
 
+    def release_host_tensors(self) -> None:
+        """Drop host-resident entry and LoRA tensors after device sharding."""
+        self.entries.clear()
+        self.core_lora.clear()
+        self.coda_lora.clear()
+
+
 def _verify_sha256(path: Path, expected_hex: str | None, label: str) -> None:
     if not expected_hex:
         return
-    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as fh:
+        actual = hashlib.file_digest(fh, "sha256").hexdigest()
     if actual.lower() != expected_hex.lower():
         raise ValueError(
             f"{path}: {label} SHA-256 mismatch (expected {expected_hex}, got {actual})"
         )
+
+
+def _validate_entry_shapes(
+    *,
+    source: Path,
+    pass_idx: int,
+    gs: torch.Tensor,
+    gm: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    hc_mult: int,
+    hidden_size: int,
+    entry_rank: int,
+) -> None:
+    checks = (
+        ("gs", tuple(gs.shape), (hc_mult, hidden_size)),
+        ("gm", tuple(gm.shape), (hc_mult, hidden_size)),
+        ("a", tuple(a.shape), (2 * hidden_size, entry_rank)),
+        ("b", tuple(b.shape), (entry_rank, hidden_size)),
+    )
+    for name, got, expected in checks:
+        if got != expected:
+            raise ValueError(
+                f"{source}: entry p{pass_idx}.{name} shape {got} != expected {expected}"
+            )
 
 
 def _extract_layer_lora_from_loop_tensors(
@@ -458,18 +548,14 @@ def _extract_layer_lora_from_loop_tensors(
         ):
             ka, kb = f"{pfx}{sub}.lora_a", f"{pfx}{sub}.lora_b"
             if ka in tensors and kb in tensors:
-                setattr(
-                    ll,
-                    site,
-                    (tensors[ka].to(torch.float32), tensors[kb].to(torch.float32)),
-                )
+                setattr(ll, site, (tensors[ka], tensors[kb]))
         if f"{pfx}attn.linears.wo_a.g0.lora_a" in tensors:
             a_list = [
-                tensors[f"{pfx}attn.linears.wo_a.g{g}.lora_a"].to(torch.float32)
+                tensors[f"{pfx}attn.linears.wo_a.g{g}.lora_a"]
                 for g in range(n_groups)
             ]
             b_list = [
-                tensors[f"{pfx}attn.linears.wo_a.g{g}.lora_b"].to(torch.float32)
+                tensors[f"{pfx}attn.linears.wo_a.g{g}.lora_b"]
                 for g in range(n_groups)
             ]
             ll.wo_a = (torch.stack(a_list, dim=0), torch.stack(b_list, dim=0))
@@ -545,8 +631,8 @@ def _extract_layer_lora_from_sushi_adapter(
                     None,
                 )
                 if ka is not None and kb is not None:
-                    a = layer_keys[ka].to(torch.float32)
-                    b = layer_keys[kb].to(torch.float32)
+                    a = layer_keys[ka]
+                    b = layer_keys[kb]
                     if ka.endswith(".lora_A.weight"):
                         a = a.t().contiguous()
                         b = b.t().contiguous()
@@ -616,16 +702,38 @@ def _load_from_trainer_loop_dir(loop_dir: Path) -> LoopAdapterBundle:
     control = bool(tcfg.get("control", False))
 
     entries: dict[int, WorkspaceEntryWeights] = {}
+    hc_mult: int | None = None
+    hidden_size: int | None = None
+    entry_rank: int | None = None
     for q in range(1, passes):
         gs = tensors[f"loop.entry.p{q}.gs"].to(torch.float32)
         gm = tensors[f"loop.entry.p{q}.gm"].to(torch.float32)
         a = tensors[f"loop.entry.p{q}.a"].to(torch.float32)
         b = tensors[f"loop.entry.p{q}.b"].to(torch.float32)
+        if hc_mult is None:
+            if gs.ndim != 2 or a.ndim != 2:
+                raise ValueError(
+                    f"{loop_dir}: entry p{q} expects 2D gs and a, got "
+                    f"gs={tuple(gs.shape)} a={tuple(a.shape)}"
+                )
+            hc_mult, hidden_size = int(gs.shape[0]), int(gs.shape[1])
+            entry_rank = int(a.shape[1])
+        assert hidden_size is not None and entry_rank is not None
+        _validate_entry_shapes(
+            source=loop_dir,
+            pass_idx=q,
+            gs=gs,
+            gm=gm,
+            a=a,
+            b=b,
+            hc_mult=hc_mult,
+            hidden_size=hidden_size,
+            entry_rank=entry_rank,
+        )
         is_zero = bool(torch.count_nonzero(gs) == 0 and torch.count_nonzero(gm) == 0)
         entries[q] = WorkspaceEntryWeights(gs=gs, gm=gm, a=a, b=b, is_zero=is_zero)
 
-    hc_mult, hidden_size = entries[1].gs.shape
-    entry_rank = int(entries[1].a.shape[1])
+    assert hc_mult is not None and hidden_size is not None and entry_rank is not None
 
     core_layers = sorted(
         {int(k.split(".")[3]) for k in tensors if k.startswith("loop.core.blocks.")}
@@ -671,12 +779,26 @@ def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
             f"{export_dir}: invalid core=[{core_start}, {core_end}) or passes={passes}"
         )
 
+    hidden_size = int(meta["hidden"])
+    hc_mult = int(meta["hc_mult"])
+    entry_rank = int(meta["entry_rank"])
     entries: dict[int, WorkspaceEntryWeights] = {}
     for q in range(1, passes):
         gs = et[f"entry.p{q}.gs"].to(torch.float32)
         gm = et[f"entry.p{q}.gm"].to(torch.float32)
         a = et[f"entry.p{q}.a"].to(torch.float32)
         b = et[f"entry.p{q}.b"].to(torch.float32)
+        _validate_entry_shapes(
+            source=export_dir,
+            pass_idx=q,
+            gs=gs,
+            gm=gm,
+            a=a,
+            b=b,
+            hc_mult=hc_mult,
+            hidden_size=hidden_size,
+            entry_rank=entry_rank,
+        )
         is_zero = bool(torch.count_nonzero(gs) == 0 and torch.count_nonzero(gm) == 0)
         entries[q] = WorkspaceEntryWeights(gs=gs, gm=gm, a=a, b=b, is_zero=is_zero)
 
@@ -703,9 +825,9 @@ def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
         core_start=core_start,
         core_end=core_end,
         passes=passes,
-        hidden_size=int(meta["hidden"]),
-        hc_mult=int(meta["hc_mult"]),
-        entry_rank=int(meta["entry_rank"]),
+        hidden_size=hidden_size,
+        hc_mult=hc_mult,
+        entry_rank=entry_rank,
         lora_rank=int(meta["lora_rank"]),
         lora_scale=float(meta["lora_scale"]),
         control=bool(meta.get("control", False)),
@@ -856,6 +978,47 @@ class ShardedLayerLoRA:
                     mv(raw.w2[1]),
                 )
 
+        # Fuse paired LoRA A matrices that share an input tensor so hot-path
+        # callers cast x to FP32 and launch the A GEMM once without extra VRAM.
+        self.wqa_wkv_a: torch.Tensor | None = None
+        if self.wq_a is not None and self.wkv is not None:
+            r0 = self.wq_a[0].shape[1]
+            self.wqa_wkv_a = torch.cat((self.wq_a[0], self.wkv[0]), dim=1).contiguous()
+            self.wq_a = (self.wqa_wkv_a[:, :r0], self.wq_a[1])
+            self.wkv = (self.wqa_wkv_a[:, r0:], self.wkv[1])
+
+        self.w13_a: torch.Tensor | None = None
+        if self.w1 is not None and self.w3 is not None:
+            r1 = self.w1[0].shape[1]
+            self.w13_a = torch.cat((self.w1[0], self.w3[0]), dim=1).contiguous()
+            self.w1 = (self.w13_a[:, :r1], self.w1[1])
+            self.w3 = (self.w13_a[:, r1:], self.w3[1])
+
+        # Exact power-of-two scale pre-folding into B removes a full FP32
+        # scaling kernel on every LoRA site while preserving IEEE-754 bits.
+        # Scale out-of-place so caller-owned host tensors are never mutated when
+        # ``device`` is CPU and ``raw`` is already FP32 contiguous.
+        self.raw_scale = float(scale)
+        site_names = ("wq_a", "wkv", "wq_b", "wo_a", "wo_b", "w1", "w3", "w2")
+        b_tensors = [
+            pair[1]
+            for name in site_names
+            if (pair := getattr(self, name)) is not None
+        ]
+        if _can_fold_pow2_scale(b_tensors, self.raw_scale):
+            if self.raw_scale != 1.0:
+                for name in site_names:
+                    pair = getattr(self, name)
+                    if pair is not None:
+                        setattr(
+                            self,
+                            name,
+                            (pair[0], (pair[1] * self.raw_scale).contiguous()),
+                        )
+            self.scale = 1.0
+        else:
+            self.scale = self.raw_scale
+
 
 class LoopState:
     """Runtime loop state owned by ``DeepseekV4Model`` when looping is enabled."""
@@ -865,6 +1028,15 @@ class LoopState:
         self.bundle = bundle
         self.entries: dict[int, WorkspaceEntryWeights] = {}
         self.weights_bound: bool = False
+        all_lora = (*bundle.core_lora.items(), *bundle.coda_lora.items())
+        self._wo_lora_layers: frozenset[int] = frozenset(
+            lid for lid, ll in all_lora if ll.has_wo_lora()
+        )
+        self._shared_expert_lora_layers: frozenset[int] = frozenset(
+            lid for lid, ll in all_lora if ll.has_shared_expert_lora()
+        )
+        self._num_core_lora: int = len(bundle.core_lora)
+        self._num_coda_lora: int = len(bundle.coda_lora)
 
     @property
     def depth(self) -> int:
@@ -884,12 +1056,10 @@ class LoopState:
         return 1
 
     def has_wo_lora(self, layer_id: int) -> bool:
-        ll = self.bundle.layer_lora(layer_id)
-        return ll is not None and ll.has_wo_lora()
+        return layer_id in self._wo_lora_layers
 
     def has_shared_expert_lora(self, layer_id: int) -> bool:
-        ll = self.bundle.layer_lora(layer_id)
-        return ll is not None and ll.has_shared_expert_lora()
+        return layer_id in self._shared_expert_lora_layers
 
     def validate_model_geometry(
         self,
@@ -942,6 +1112,7 @@ class LoopState:
         if self.weights_bound:
             return
         if model.end_layer <= self.core_start:
+            self.bundle.release_host_tensors()
             self.weights_bound = True
             return
 
@@ -997,12 +1168,13 @@ class LoopState:
             if model.start_layer <= lid < model.end_layer:
                 bind_layer(lid, raw)
 
+        self.bundle.release_host_tensors()
         self.weights_bound = True
         msg = (
             f"dsv41_loop: bound weights on tp_rank={tp_rank}/{tp_size} device={device} "
             f"(depth={self.cfg.depth} zero={self.cfg.zero} "
             f"cd_omega={self.cfg.cd_omega:.3f} entries={len(self.entries)} "
-            f"core={len(self.bundle.core_lora)} coda={len(self.bundle.coda_lora)} "
+            f"core={self._num_core_lora} coda={self._num_coda_lora} "
             f"anchor_only={self.cfg.anchor_only})"
         )
         logger.info("%s", msg)
@@ -1042,9 +1214,14 @@ def loop_state() -> LoopState | None:
 
 
 def set_layer_loop_state(
-    layer: Any, *, pass_idx: int = 0, lora_active: bool = False
+    layer: Any,
+    *,
+    pass_idx: int = 0,
+    lora_active: bool = False,
+    skip_late_admission: bool = False,
 ) -> None:
-    """Select the active SWA pass cache and stem LoRA state on ``layer``."""
+    """Select the active SWA pass cache, stem LoRA, and late-admission state."""
+    layer._dsv41_skip_late_admission = skip_late_admission
     attn = getattr(layer, "attn", None)
     if attn is not None:
         base_swa = getattr(attn, "_base_swa_cache_layer", None)
@@ -1079,5 +1256,6 @@ __all__ = [
     "lora_delta",
     "pad_and_slice_column",
     "pad_and_slice_row",
+    "paired_lora_deltas",
     "set_layer_loop_state",
 ]

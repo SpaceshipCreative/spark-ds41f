@@ -125,6 +125,10 @@ class SiluAndMulClampFP32(nn.Module):
     inputs; the module declares that kernel. Without it (kernel tests) nothing is
     declared. With ``mxfp8_output=True``, ``declare_kernels`` declares
     ``swiglu_clamp_cast_kernel`` and ``forward_mxfp8`` returns ``MXFP8Rows`` directly.
+    With ``also_bf16=True`` alongside ``mxfp8_output=True``, it also declares
+    ``swiglu_clamp_kernel`` and warms TileKernels' per-token MXFP8 cast so callers
+    can run fused ``forward_mxfp8`` on unadapted passes and BF16 ``forward`` plus
+    ``cast_mxfp8`` when post-activation LoRA (e.g. shared-expert ``w2``) is active.
     """
 
     def __init__(
@@ -133,17 +137,35 @@ class SiluAndMulClampFP32(nn.Module):
         width: int | None = None,
         *,
         mxfp8_output: bool = False,
+        also_bf16: bool = False,
     ):
         super().__init__()
         self.limit = float(swiglu_limit)
         self.width = width
         self.mxfp8_output = mxfp8_output
+        self.also_bf16 = also_bf16
 
     def declare_kernels(self) -> None:
-        """Declare the kernel of the owner's width, and keep it in ``_kernel``."""
+        """Declare the kernel(s) of the owner's width, and keep them cached."""
         if self.width is None:
             return
         width, limit = self.width, self.limit
+        if self.mxfp8_output and self.also_bf16:
+            from .linear import _warm_casts
+
+            def bind() -> None:
+                _cast_kernel(width, limit)
+                _kernel(width, limit)
+
+            prepare.declare(
+                lambda: [
+                    prepare.call(swiglu_clamp_cast_kernel, width, limit),
+                    prepare.call(swiglu_clamp_kernel, width, limit),
+                ],
+                bind=bind,
+                warm=lambda: _warm_casts(width),
+            )
+            return
         if self.mxfp8_output:
             prepare.declare(
                 lambda: [prepare.call(swiglu_clamp_cast_kernel, width, limit)],
