@@ -48,6 +48,7 @@ import json
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -139,6 +140,7 @@ class LoopFFNContext:
     lora_scale_mult: float = 1.0
     is_final_pass: bool = True
     token_mask: torch.Tensor | None = None
+    pass_idx: int = 0
 
 
 _LOOP_FFN_STACK: list[LoopFFNContext] = []
@@ -151,6 +153,7 @@ def loop_ffn_context(
     lora_scale_mult: float = 1.0,
     is_final_pass: bool = True,
     token_mask: torch.Tensor | None = None,
+    pass_idx: int = 0,
 ):
     """Propagate stateless per-pass FFN flags to router, shared MLP, and prefetch hooks."""
     _LOOP_FFN_STACK.append(
@@ -159,6 +162,7 @@ def loop_ffn_context(
             lora_scale_mult=float(lora_scale_mult),
             is_final_pass=is_final_pass,
             token_mask=token_mask,
+            pass_idx=int(pass_idx),
         )
     )
     try:
@@ -170,6 +174,88 @@ def loop_ffn_context(
 def current_loop_ffn_context() -> LoopFFNContext | None:
     """Return active scoped FFN loop context, or ``None`` outside looped FFN."""
     return _LOOP_FFN_STACK[-1] if _LOOP_FFN_STACK else None
+
+
+def _resolve_by_pass(
+    mapping: dict[int, Any] | None,
+    pass_idx: int,
+    fallback: Any = None,
+) -> Any:
+    """Resolve pass-indexed tensor/tuple with clamp to largest trained pass ``<= pass_idx``."""
+    if not mapping:
+        return fallback
+    hit = mapping.get(pass_idx)
+    if hit is not None:
+        return hit
+    le_keys = [k for k in mapping if k <= pass_idx]
+    if le_keys:
+        return mapping[max(le_keys)]
+    if fallback is not None:
+        return fallback
+    return mapping[min(mapping)]
+
+
+def resolve_router_bias(
+    module: Any,
+    base_bias: torch.Tensor | None,
+    *,
+    lora_active: bool,
+    pass_idx: int = 0,
+) -> torch.Tensor | None:
+    """Select pre-summed per-pass or shared Pass-1 router bias (0.00 ms swap)."""
+    if not lora_active:
+        return base_bias
+    by_pass = getattr(module, "_dsv41_bias_by_pass", None)
+    bias_p1 = getattr(module, "_dsv41_bias_p1", None)
+    if by_pass:
+        return _resolve_by_pass(by_pass, pass_idx, fallback=bias_p1)
+    return bias_p1 if bias_p1 is not None else base_bias
+
+
+def resolve_layerscale(
+    layer: Any,
+    *,
+    lora_active: bool,
+    pass_idx: int = 0,
+) -> tuple[float, float]:
+    """Select pre-computed ``(1 + attn_ls, 1 + ffn_ls)`` for Pass ``p >= 1`` (0.00 ms)."""
+    if not lora_active:
+        return 1.0, 1.0
+    by_pass = getattr(layer, "_dsv41_layerscale_by_pass", None)
+    if not by_pass:
+        return 1.0, 1.0
+    return _resolve_by_pass(by_pass, pass_idx, fallback=(1.0, 1.0))
+
+
+def apply_indexer_weights_proj_lora(
+    hidden_states: torch.Tensor,
+    out: torch.Tensor,
+    lora: Any,
+    *,
+    proj_scale: float = 1.0,
+    lora_scale_mult: float = 1.0,
+    token_mask: torch.Tensor | None = None,
+    pass_idx: int = 0,
+) -> torch.Tensor:
+    """Add ``indexer.weights_proj`` LoRA/BoRA in-place onto ``out`` (zero de-fusion).
+
+    Accounts for ``TileLangScaledLinearMethod``'s pre-folded ``proj_scale``
+    ``(index_n_heads * 128) ** -0.5`` so the delta matches an unscaled reference
+    LoRA multiplied by ``proj_scale``.
+    """
+    if lora is None or getattr(lora, "indexer_weights_proj", None) is None:
+        return out
+    eff_scale = float(lora.scale) * float(lora_scale_mult) * float(proj_scale)
+    apply_site_lora_add(
+        hidden_states,
+        lora,
+        "indexer_weights_proj",
+        out,
+        pass_idx=pass_idx,
+        scale=eff_scale,
+        token_mask=token_mask,
+    )
+    return out
 
 
 @contextlib.contextmanager
@@ -295,6 +381,9 @@ class LoopRuntimeConfig:
     lora_dtype: str = "fp32"
     selective: str = "off"
     halt_threshold: float | None = None
+    cd_adaptive: bool = False
+    cd_damp_osc: bool = False
+    cd_vel_scale: float = 1.0
 
     @classmethod
     def from_env(cls) -> LoopRuntimeConfig | None:
@@ -392,6 +481,38 @@ class LoopRuntimeConfig:
                     f"DSV41_LOOP_HALT_THRESHOLD must be finite, got {halt_threshold!r}"
                 )
 
+        cd_adaptive = _parse_bool(
+            _env_first(
+                "SPARK_DS41F_LOOP_CD_ADAPTIVE",
+                "DSV41_LOOP_CD_ADAPTIVE",
+                default="0",
+            ),
+            "DSV41_LOOP_CD_ADAPTIVE",
+        )
+        cd_damp_osc = _parse_bool(
+            _env_first(
+                "SPARK_DS41F_LOOP_CD_DAMP_OSC",
+                "DSV41_LOOP_CD_DAMP_OSC",
+                default="0",
+            ),
+            "DSV41_LOOP_CD_DAMP_OSC",
+        )
+        raw_vel_scale = _env_first(
+            "SPARK_DS41F_LOOP_CD_VEL_SCALE",
+            "DSV41_LOOP_CD_VEL_SCALE",
+            default="1.0",
+        )
+        try:
+            cd_vel_scale = float(raw_vel_scale)
+        except ValueError:
+            raise ValueError(
+                f"DSV41_LOOP_CD_VEL_SCALE must be a finite float >= 0, got {raw_vel_scale!r}"
+            ) from None
+        if not math.isfinite(cd_vel_scale) or cd_vel_scale < 0.0:
+            raise ValueError(
+                f"DSV41_LOOP_CD_VEL_SCALE must be finite and >= 0, got {cd_vel_scale!r}"
+            )
+
         return cls(
             loop_dir=loop_dir,
             depth=depth,
@@ -403,6 +524,9 @@ class LoopRuntimeConfig:
             lora_dtype=lora_dtype,
             selective=selective,
             halt_threshold=halt_threshold,
+            cd_adaptive=cd_adaptive,
+            cd_damp_osc=cd_damp_osc,
+            cd_vel_scale=cd_vel_scale,
         )
 
 
@@ -445,12 +569,14 @@ def entry_apply(
     norm_a: torch.Tensor | None = None,
     tau_gs_delta: torch.Tensor | None = None,
     tau: float = 0.0,
+    a_up: torch.Tensor | None = None,
+    ortho_inj: bool = False,
 ) -> torch.Tensor:
     """WorkspaceEntry per hyper-connection stream (``[T, hc_mult, hidden]``).
 
-    Supports both v1 (``entry_gate_mode="tanh"``) and v2 (``entry_gate_mode="rlt"``)
+    Supports v1 (``entry_gate_mode="tanh"``) and v2 (``entry_gate_mode="rlt"``)
     along with optional Birkhoff stream mixing ``h_loop``, learned ``norm_s``/``norm_a``
-    weights, and horizon conditioning ``tau_gs_delta``.
+    weights, horizon conditioning ``tau_gs_delta``, SwiGLU ``a_up``, and ``ortho_inj``.
     """
     if anchor.shape != s.shape:
         raise ValueError(f"anchor shape {anchor.shape} != s shape {s.shape}")
@@ -482,17 +608,33 @@ def entry_apply(
         else s_hat
     )
     pair = torch.cat((ns, na), dim=-1)
-    delta = torch.matmul(torch.matmul(pair, a.to(torch.float32)), b.to(torch.float32))
+    if a_up is not None:
+        gate = torch.matmul(pair, a.to(torch.float32))
+        up = torch.matmul(pair, a_up.to(torch.float32))
+        delta = torch.matmul(
+            torch.nn.functional.silu(gate) * up, b.to(torch.float32)
+        )
+    else:
+        delta = torch.matmul(
+            torch.matmul(pair, a.to(torch.float32)), b.to(torch.float32)
+        )
+    if ortho_inj:
+        proj_coeff = torch.sum(s_mixed * af, dim=-1, keepdim=True) / (
+            torch.sum(af * af, dim=-1, keepdim=True) + ENTRY_EPS
+        )
+        s_term = s_mixed - proj_coeff * af
+    else:
+        s_term = s_mixed - af
     gs_eff = gs.to(torch.float32)
     if tau_gs_delta is not None and tau != 0.0:
         gs_eff = gs_eff + float(tau) * tau_gs_delta.to(torch.float32)
     if entry_gate_mode == "rlt":
         alpha = torch.sigmoid(gs_eff + float(gs_bias))
-        out = af + alpha * (s_mixed - af) + delta
+        out = af + alpha * s_term + delta
     else:
         if gm is None:
             raise ValueError("entry_gate_mode='tanh' requires gm tensor")
-        out = af + torch.tanh(gs_eff) * (s_mixed - af) + gm.to(torch.float32) * delta
+        out = af + torch.tanh(gs_eff) * s_term + gm.to(torch.float32) * delta
     return out.to(anchor.dtype)
 
 
@@ -500,17 +642,82 @@ def loop_cd(
     final: torch.Tensor,
     ref: torch.Tensor,
     omega: float,
+    *,
+    omega_vec: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """LoopCD-Hidden contrast in FP32 with per-(token, stream) RMS matching."""
-    if omega == 0.0:
+    if omega_vec is None and omega == 0.0:
         return final
     if final.shape != ref.shape:
         raise ValueError(f"final shape {final.shape} != ref shape {ref.shape}")
     mf = final.to(torch.float32)
     rf = ref.to(torch.float32)
-    pushed = mf + float(omega) * (mf - rf)
+    if omega_vec is not None:
+        w = omega_vec.to(device=mf.device, dtype=torch.float32)
+        while w.ndim < mf.ndim:
+            w = w.unsqueeze(-1)
+        pushed = mf + w * (mf - rf)
+    else:
+        pushed = mf + float(omega) * (mf - rf)
     out = pushed * (_rms(mf) / _rms(pushed))
     return out.to(final.dtype)
+
+
+def compute_adaptive_cd_omega(
+    s_curr: torch.Tensor,
+    s_ref: torch.Tensor,
+    cd_omega: float,
+    *,
+    adaptive: bool = False,
+    damp_osc: bool = False,
+    vel_scale: float = 1.0,
+    s_prev: torch.Tensor | None = None,
+    s_prev2: torch.Tensor | None = None,
+    halt_probs: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Compute per-token effective LoopCD ``omega_eff[t]`` with zero host sync.
+
+    - ``adaptive=True`` scales ``cd_omega`` by ``clamp(vel_scale * ||s_curr - s_ref|| / (||s_ref|| + eps), 0, 1)``
+      and (when ``halt_probs`` is provided) by ``clamp(1 - halt_probs, 0, 1)``.
+    - ``damp_osc=True`` with ``s_prev`` and ``s_prev2`` (``depth >= 3``) scales
+      by ``max(0, 1 + cos_dir)`` whenever ``cos_dir < 0``.
+    """
+    if cd_omega == 0.0 or (not adaptive and not damp_osc):
+        return None
+    t = s_curr.shape[0]
+    omega_eff = torch.full(
+        (t,), float(cd_omega), dtype=torch.float32, device=s_curr.device
+    )
+    if adaptive:
+        sc = s_curr.to(torch.float32).reshape(t, -1)
+        sr = s_ref.to(torch.float32).reshape(t, -1)
+        vel = torch.linalg.vector_norm(sc - sr, dim=-1) / (
+            torch.linalg.vector_norm(sr, dim=-1) + ENTRY_EPS
+        )
+        omega_eff = omega_eff * torch.clamp(float(vel_scale) * vel, 0.0, 1.0)
+        if halt_probs is not None:
+            hp = halt_probs[:t].to(device=omega_eff.device, dtype=torch.float32)
+            omega_eff = omega_eff * torch.clamp(1.0 - hp, 0.0, 1.0)
+    if damp_osc and s_prev is not None and s_prev2 is not None:
+        sp = s_prev.to(torch.float32).reshape(t, -1)
+        sp2 = s_prev2.to(torch.float32).reshape(t, -1)
+        sc = s_curr.to(torch.float32).reshape(t, -1)
+        d_curr = sc - sp
+        d_prev = sp - sp2
+        dot = torch.sum(d_curr * d_prev, dim=-1)
+        denom = (
+            torch.linalg.vector_norm(d_curr, dim=-1)
+            * torch.linalg.vector_norm(d_prev, dim=-1)
+            + ENTRY_EPS
+        )
+        cos_dir = dot / denom
+        osc_damp = torch.where(
+            cos_dir < 0.0,
+            torch.clamp(1.0 + cos_dir, min=0.0),
+            torch.ones_like(cos_dir),
+        )
+        omega_eff = omega_eff * osc_damp
+    return omega_eff
 
 
 def _is_exact_pow2_scale(scale: float) -> bool:
@@ -748,6 +955,260 @@ def grouped_wo_a_lora_delta(
     return res
 
 
+@dataclass(frozen=True)
+class BoRAShardSpec:
+    """Block-alignment metadata for TP-sharded BoRA without extra AllReduces.
+
+    When ``in_spans is None`` and ``out_slice is None``, the shard is block-aligned
+    (e.g. TP=1, 2, 4 with ``b=4``) and runs the fused TileLang BoRA kernels directly.
+    When TP splits a BoRA block (e.g. TP=3 with ``b=4``), ``in_spans`` (RowParallel)
+    or ``out_slice`` (ColumnParallel) gives exact mathematical reconstruction with
+    zero extra AllReduces.
+    """
+
+    b_total: int
+    in_blk: int
+    out_blk: int
+    in_spans: tuple[tuple[int, int, int], ...] | None = None  # (local_lo, local_hi, global_j)
+    out_slice: tuple[int, int, int] | None = None  # (slice_start, slice_len, local_width)
+
+    @property
+    def is_aligned(self) -> bool:
+        return self.in_spans is None and self.out_slice is None
+
+
+def _bora_unaligned_add_torch(
+    x: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sigma: torch.Tensor,
+    y: torch.Tensor,
+    spec: BoRAShardSpec,
+    *,
+    scale: float = 1.0,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    b_out, b_in, r = sigma.shape
+    x_2d = x.reshape(-1, a.shape[0]).to(torch.float32)
+    m = x_2d.shape[0]
+    a_f32 = a.to(torch.float32)
+    b_f32 = b.to(torch.float32)
+    sig_f32 = sigma.to(torch.float32)
+
+    if spec.in_spans is not None:
+        h = torch.zeros((m, b_in, r), dtype=torch.float32, device=x_2d.device)
+        for lo, hi, gj in spec.in_spans:
+            h[:, gj, :] = h[:, gj, :] + torch.matmul(x_2d[:, lo:hi], a_f32[lo:hi, :])
+    else:
+        xb = x_2d.reshape(m, b_in, spec.in_blk)
+        ab = a_f32.reshape(b_in, spec.in_blk, r)
+        h = torch.einsum("tju,juk->tjk", xb, ab)
+
+    z = torch.einsum("ijk,tjk->tik", sig_f32, h)
+    bb = b_f32.reshape(r, b_out, spec.out_blk).permute(1, 0, 2)
+    out = torch.einsum("tik,ikv->tiv", z, bb).reshape(m, b_out * spec.out_blk)
+    if scale != 1.0:
+        out = out * float(scale)
+
+    if spec.out_slice is not None:
+        s0, slen, local_w = spec.out_slice
+        if slen == local_w:
+            out = out[:, s0 : s0 + slen]
+        else:
+            padded = out.new_zeros((m, local_w))
+            padded[:, :slen] = out[:, s0 : s0 + slen]
+            out = padded
+
+    delta = out.to(y.dtype)
+    if token_mask is not None:
+        mask = token_mask[:m].to(device=y.device, dtype=torch.bool)
+        while mask.ndim < delta.ndim:
+            mask = mask.unsqueeze(-1)
+        y_2d = y.reshape(m, -1)
+        y_2d.copy_(torch.where(mask, y_2d + delta, y_2d))
+    else:
+        y.reshape(m, -1).add_(delta)
+    return y
+
+
+def apply_bora_add(
+    x: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sigma: torch.Tensor,
+    y: torch.Tensor,
+    *,
+    scale: float = 1.0,
+    spec: BoRAShardSpec | None = None,
+    use_tilelang: bool = True,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """In-place BoRA add (BF16/FP32 input) with exact TP sharding."""
+    if spec is not None and not spec.is_aligned:
+        return _bora_unaligned_add_torch(
+            x, a, b, sigma, y, spec, scale=scale, token_mask=token_mask
+        )
+    from spark_ds41.tilelang.loop import bora_bf16_add
+
+    return bora_bf16_add(
+        x,
+        a,
+        b,
+        sigma,
+        y,
+        scale=scale,
+        token_mask=token_mask,
+        use_tilelang=use_tilelang,
+    )
+
+
+def apply_bora_mxfp8_add(
+    xq: torch.Tensor,
+    xsf: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sigma: torch.Tensor,
+    y: torch.Tensor,
+    *,
+    scale: float = 1.0,
+    rows: int | None = None,
+    spec: BoRAShardSpec | None = None,
+    use_tilelang: bool = True,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """In-place MXFP8-input BoRA add with exact TP sharding."""
+    m = y.shape[0] if rows is None else int(rows)
+    if spec is not None and not spec.is_aligned:
+        from spark_ds41.tilelang.loop import dequantize_mxfp8
+
+        x_f32 = dequantize_mxfp8(xq, xsf, rows=m)
+        return _bora_unaligned_add_torch(
+            x_f32, a, b, sigma, y[:m], spec, scale=scale, token_mask=token_mask
+        )
+    from spark_ds41.tilelang.loop import bora_mxfp8_add
+
+    return bora_mxfp8_add(
+        xq,
+        xsf,
+        a,
+        b,
+        sigma,
+        y,
+        scale=scale,
+        rows=m,
+        token_mask=token_mask,
+        use_tilelang=use_tilelang,
+    )
+
+
+def apply_site_lora_add(
+    x: torch.Tensor,
+    lora: Any,
+    site: str,
+    y: torch.Tensor,
+    *,
+    pass_idx: int = 0,
+    scale: float | None = None,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Resolve pass-split ``B_p`` + optional BoRA ``sigma`` for ``site`` and add into ``y``."""
+    resolved = lora.resolve_site(site, pass_idx)
+    if resolved is None:
+        return y
+    a, b, sigma, spec = resolved
+    eff_scale = float(lora.scale) if scale is None else float(scale)
+    use_tl = getattr(lora, "use_tilelang", True)
+    if sigma is not None:
+        return apply_bora_add(
+            x,
+            a,
+            b,
+            sigma,
+            y,
+            scale=eff_scale,
+            spec=spec,
+            use_tilelang=use_tl,
+            token_mask=token_mask,
+        )
+    return apply_lora_add(
+        x,
+        a,
+        b,
+        y,
+        scale=eff_scale,
+        use_tilelang=use_tl,
+        token_mask=token_mask,
+    )
+
+
+def apply_site_lora_mxfp8_add(
+    xq: torch.Tensor,
+    xsf: torch.Tensor,
+    lora: Any,
+    site: str,
+    y: torch.Tensor,
+    *,
+    pass_idx: int = 0,
+    scale: float | None = None,
+    rows: int | None = None,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Resolve pass-split ``B_p`` + optional BoRA ``sigma`` for MXFP8-input ``site``."""
+    resolved = lora.resolve_site(site, pass_idx)
+    if resolved is None:
+        return y
+    a, b, sigma, spec = resolved
+    eff_scale = float(lora.scale) if scale is None else float(scale)
+    use_tl = getattr(lora, "use_tilelang", True)
+    if sigma is not None:
+        return apply_bora_mxfp8_add(
+            xq,
+            xsf,
+            a,
+            b,
+            sigma,
+            y,
+            scale=eff_scale,
+            rows=rows,
+            spec=spec,
+            use_tilelang=use_tl,
+            token_mask=token_mask,
+        )
+    return apply_lora_mxfp8_add(
+        xq,
+        xsf,
+        a,
+        b,
+        y,
+        scale=eff_scale,
+        rows=rows,
+        use_tilelang=use_tl,
+        token_mask=token_mask,
+    )
+
+
+def apply_loop_swiglu_add(
+    x: torch.Tensor,
+    loop_mlp: Any,
+    y: torch.Tensor,
+    *,
+    use_tilelang: bool = True,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """In-place ``y += cast((silu(x @ w_gate) * (x @ w_up)) @ w_down)``."""
+    from spark_ds41.tilelang.loop import loop_swiglu_add
+
+    return loop_swiglu_add(
+        x,
+        loop_mlp.w_gate,
+        loop_mlp.w_up,
+        loop_mlp.w_down,
+        y,
+        token_mask=token_mask,
+        use_tilelang=use_tilelang,
+    )
+
+
 @dataclass
 class HaltProbeWeights:
     """Optional linear halting probe loaded from ``halt.safetensors``."""
@@ -760,6 +1221,29 @@ class HaltProbeWeights:
             proj_w=self.proj_w.to(device=device, dtype=torch.float32).contiguous(),
             proj_b=self.proj_b.to(device=device, dtype=torch.float32).contiguous(),
         )
+
+
+def compute_halt_probs(
+    s_0: torch.Tensor,
+    halt_weights: HaltProbeWeights,
+) -> torch.Tensor:
+    """Compute per-token ``[T]`` FP32 continue/halt probe probability (zero host sync)."""
+    if s_0.ndim != 3:
+        raise ValueError(f"expected 3D [T, hc, D], got {s_0.shape}")
+    t, hc, d = s_0.shape
+    sf = s_0.to(torch.float32)
+    w = halt_weights.proj_w.to(device=s_0.device, dtype=torch.float32)
+    b = halt_weights.proj_b.to(device=s_0.device, dtype=torch.float32).reshape(-1)[0]
+    if w.shape[0] == hc * d:
+        feat = sf.reshape(t, hc * d)
+    elif w.shape[0] == d:
+        feat = sf.mean(dim=1)
+    else:
+        raise ValueError(
+            f"halt probe proj_w input dim {w.shape[0]} incompatible with "
+            f"(hc={hc}, D={d})"
+        )
+    return torch.sigmoid(torch.matmul(feat, w).squeeze(-1) + b)
 
 
 def compute_halt_mask(
@@ -789,19 +1273,7 @@ def compute_halt_mask(
     t, hc, d = anchor_h.shape
 
     if halt_weights is not None:
-        sf = s_0.to(torch.float32)
-        w = halt_weights.proj_w.to(device=s_0.device, dtype=torch.float32)
-        b = halt_weights.proj_b.to(device=s_0.device, dtype=torch.float32).reshape(-1)[0]
-        if w.shape[0] == hc * d:
-            feat = sf.reshape(t, hc * d)
-        elif w.shape[0] == d:
-            feat = sf.mean(dim=1)
-        else:
-            raise ValueError(
-                f"halt probe proj_w input dim {w.shape[0]} incompatible with "
-                f"(hc={hc}, D={d})"
-            )
-        prob = torch.sigmoid(torch.matmul(feat, w).squeeze(-1) + b)
+        prob = compute_halt_probs(s_0, halt_weights)
         run_p1 = prob >= float(threshold)
     else:
         af = anchor_h.to(torch.float32).reshape(t, hc * d)
@@ -834,6 +1306,7 @@ def selective_loop_merge_cd(
     run_p1: torch.Tensor,
     omega: float = 0.0,
     *,
+    omega_vec: torch.Tensor | None = None,
     use_tilelang: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Selectively merge looped tokens (with optional LoopCD) and halted Pass-0 tokens."""
@@ -847,6 +1320,7 @@ def selective_loop_merge_cd(
         pre_first,
         run_p1,
         omega=omega,
+        omega_vec=omega_vec,
         use_tilelang=use_tilelang,
     )
 
@@ -905,6 +1379,8 @@ class WorkspaceEntryWeights:
     pre_beta: torch.Tensor | None = None  # [hc] fp32 logits
     pre_beta_sig: torch.Tensor | None = None  # [hc] fp32 sigmoid(pre_beta)
     tau_gs_delta: torch.Tensor | None = None  # [hc, D] fp32
+    a_up: torch.Tensor | None = None  # [2*D, r] fp32 (WorkspaceEntryV2 SwiGLU)
+    ortho_inj: bool = False  # WorkspaceEntryV2 orthogonal injection
 
     def to(self, device: torch.device) -> WorkspaceEntryWeights:
         def _mv(t: torch.Tensor | None) -> torch.Tensor | None:
@@ -935,6 +1411,8 @@ class WorkspaceEntryWeights:
             pre_beta=_mv(self.pre_beta),
             pre_beta_sig=_mv(pre_beta_sig),
             tau_gs_delta=_mv(self.tau_gs_delta),
+            a_up=_mv(self.a_up),
+            ortho_inj=self.ortho_inj,
         )
 
     def resolve_gs_eff(self, tau: float = 0.0) -> torch.Tensor:
@@ -951,6 +1429,10 @@ class WorkspaceEntryWeights:
         d = self.gs.shape[-1]
         a_anc = self.a.clone()
         a_anc[:d, :].zero_()
+        a_up_anc = None
+        if self.a_up is not None:
+            a_up_anc = self.a_up.clone()
+            a_up_anc[:d, :].zero_()
         if self.entry_gate_mode == "rlt":
             # sigmoid(-100 + gs_bias) == 0.0 exactly in IEEE FP32 without -inf/NaN risk.
             gs_off = torch.full_like(self.gs, -100.0)
@@ -975,7 +1457,27 @@ class WorkspaceEntryWeights:
             pre_beta=None,
             pre_beta_sig=None,
             tau_gs_delta=None,
+            a_up=a_up_anc,
+            ortho_inj=self.ortho_inj,
         )
+
+
+@dataclass
+class LoopMLPWeights:
+    """Pass-1+ nonlinear ``LoopSwiGLU`` side-branch weights (trainer layout)."""
+
+    w_gate: torch.Tensor  # [D, d_mid]
+    w_up: torch.Tensor  # [D, d_mid]
+    w_down: torch.Tensor  # [d_mid, D]
+
+
+@dataclass
+class ShardedLoopMLP:
+    """TP-sharded ``LoopSwiGLU`` side-branch weights on device."""
+
+    w_gate: torch.Tensor  # [D, d_mid_local]
+    w_up: torch.Tensor  # [D, d_mid_local]
+    w_down: torch.Tensor  # [d_mid_local, D]
 
 
 @dataclass
@@ -997,10 +1499,23 @@ class LayerLoRA:
     w2: tuple[torch.Tensor, torch.Tensor] | None = None
     # Optional v2 per-layer hooks
     router_bias: torch.Tensor | None = None  # [num_experts] fp32
+    router_bias_by_pass: dict[int, torch.Tensor] | None = None  # pass_idx -> [num_experts] fp32
     router_lora: tuple[torch.Tensor, torch.Tensor] | None = None  # ([D, r_g], [r_g, E])
     attn_norm_delta: torch.Tensor | None = None  # [D] fp32
     ffn_norm_delta: torch.Tensor | None = None  # [D] fp32
+    mhc_attn_base_delta: torch.Tensor | None = None  # [mix_hc] fp32
+    mhc_attn_scale_delta: torch.Tensor | None = None  # [3] fp32
+    mhc_ffn_base_delta: torch.Tensor | None = None  # [mix_hc] fp32
+    mhc_ffn_scale_delta: torch.Tensor | None = None  # [3] fp32
+    indexer_weights_proj: tuple[torch.Tensor, torch.Tensor] | None = None  # ([D, r], [r, H_idx])
     tau_lora_scale: tuple[float, float] | None = None  # (s0, s1) from [2] fp32
+    # Optional R6 v2 upgrades: pass-split B_p, BoRA sigma, LoopSwiGLU, q_temp, LayerScale_p
+    site_b_by_pass: dict[str, dict[int, torch.Tensor]] | None = None
+    site_sigma: dict[str, torch.Tensor] | None = None
+    site_sigma_by_pass: dict[str, dict[int, torch.Tensor]] | None = None
+    loop_mlp: LoopMLPWeights | None = None
+    q_temp_by_pass: dict[int, torch.Tensor] | None = None  # pass_idx -> [num_heads] fp32
+    layerscale_by_pass: dict[int, tuple[float, float]] | None = None  # pass_idx -> (attn_ls, ffn_ls)
 
     def has_shared_expert_lora(self) -> bool:
         return any(x is not None for x in (self.w1, self.w3, self.w2))
@@ -1014,7 +1529,15 @@ class LayerLoRA:
     def has_attn_lora(self) -> bool:
         return any(
             x is not None
-            for x in (self.wq_a, self.wq_b, self.wkv, self.wo_a, self.wo_b)
+            for x in (
+                self.wq_a,
+                self.wq_b,
+                self.wkv,
+                self.wo_a,
+                self.wo_b,
+                self.indexer_weights_proj,
+                self.q_temp_by_pass,
+            )
         )
 
     def max_rank(self) -> int:
@@ -1028,6 +1551,7 @@ class LayerLoRA:
             self.w3,
             self.w2,
             self.router_lora,
+            self.indexer_weights_proj,
         ):
             if pair is not None:
                 ranks.append(int(pair[0].shape[-1]))
@@ -1053,6 +1577,8 @@ class LoopAdapterBundle:
     entry_gate_mode: str = "tanh"
     entry_gs_bias: float = DEFAULT_RLT_GS_BIAS
     halt_weights: HaltProbeWeights | None = None
+    entry_swiglu: bool = False
+    entry_ortho_inj: bool = False
 
     def entry_for_pass(self, pass_idx: int) -> WorkspaceEntryWeights:
         """Clamp ``pass_idx >= passes`` to ``passes - 1`` (depth extrapolation)."""
@@ -1077,6 +1603,8 @@ class LoopAdapterBundle:
                 is_zero=True,
                 entry_gate_mode=e.entry_gate_mode,
                 gs_bias=e.gs_bias,
+                a_up=None if e.a_up is None else e.a_up.clone(),
+                ortho_inj=e.ortho_inj,
             )
             for q, e in self.entries.items()
         }
@@ -1084,6 +1612,37 @@ class LoopAdapterBundle:
         def z_layer(ll: LayerLoRA) -> LayerLoRA:
             def zp(p: tuple[torch.Tensor, torch.Tensor] | None):
                 return None if p is None else (p[0].clone(), torch.zeros_like(p[1]))
+
+            z_b_by_pass = (
+                {
+                    site: {q: torch.zeros_like(b) for q, b in pmap.items()}
+                    for site, pmap in ll.site_b_by_pass.items()
+                }
+                if ll.site_b_by_pass
+                else None
+            )
+            z_sigma = (
+                {site: s.clone() for site, s in ll.site_sigma.items()}
+                if ll.site_sigma
+                else None
+            )
+            z_sigma_by_pass = (
+                {
+                    site: {q: s.clone() for q, s in pmap.items()}
+                    for site, pmap in ll.site_sigma_by_pass.items()
+                }
+                if ll.site_sigma_by_pass
+                else None
+            )
+            z_mlp = (
+                LoopMLPWeights(
+                    w_gate=ll.loop_mlp.w_gate.clone(),
+                    w_up=ll.loop_mlp.w_up.clone(),
+                    w_down=torch.zeros_like(ll.loop_mlp.w_down),
+                )
+                if ll.loop_mlp is not None
+                else None
+            )
 
             return LayerLoRA(
                 wq_a=zp(ll.wq_a),
@@ -1095,10 +1654,22 @@ class LoopAdapterBundle:
                 w3=zp(ll.w3),
                 w2=zp(ll.w2),
                 router_bias=None,
+                router_bias_by_pass=None,
                 router_lora=zp(ll.router_lora),
                 attn_norm_delta=None,
                 ffn_norm_delta=None,
+                mhc_attn_base_delta=None,
+                mhc_attn_scale_delta=None,
+                mhc_ffn_base_delta=None,
+                mhc_ffn_scale_delta=None,
+                indexer_weights_proj=zp(ll.indexer_weights_proj),
                 tau_lora_scale=None,
+                site_b_by_pass=z_b_by_pass,
+                site_sigma=z_sigma,
+                site_sigma_by_pass=z_sigma_by_pass,
+                loop_mlp=z_mlp,
+                q_temp_by_pass=None,
+                layerscale_by_pass=None,
             )
 
         return LoopAdapterBundle(
@@ -1117,6 +1688,8 @@ class LoopAdapterBundle:
             entry_gate_mode=self.entry_gate_mode,
             entry_gs_bias=self.entry_gs_bias,
             halt_weights=None,
+            entry_swiglu=self.entry_swiglu,
+            entry_ortho_inj=self.entry_ortho_inj,
         )
 
     def release_host_tensors(self) -> None:
@@ -1177,6 +1750,7 @@ def _validate_entry_shapes(
     norm_a: torch.Tensor | None = None,
     pre_beta: torch.Tensor | None = None,
     tau_gs_delta: torch.Tensor | None = None,
+    a_up: torch.Tensor | None = None,
 ) -> None:
     r = int(a.shape[1]) if entry_rank is None else entry_rank
     checks: list[tuple[str, tuple[int, ...], tuple[int, ...]]] = [
@@ -1184,6 +1758,8 @@ def _validate_entry_shapes(
         ("a", tuple(a.shape), (2 * hidden_size, r)),
         ("b", tuple(b.shape), (r, hidden_size)),
     ]
+    if a_up is not None:
+        checks.append(("a_up", tuple(a_up.shape), (2 * hidden_size, r)))
     if gm is not None:
         checks.append(("gm", tuple(gm.shape), (hc_mult, hidden_size)))
     elif entry_gate_mode == "tanh":
@@ -1246,6 +1822,69 @@ def _extract_tau_scale(
     return (float(tf[0].item()), float(tf[1].item()))
 
 
+_PASS_ROUTER_BIAS_RE = re.compile(r"(?:^|\.)(?:ffn|mlp)\.gate\.p(\d+)\.router_bias$")
+_PASS_Q_TEMP_RE = re.compile(r"(?:^|\.)(?:attn|self_attn)\.p(\d+)\.q_temp$")
+_PASS_LAYERSCALE_RE = re.compile(r"(?:^|\.)p(\d+)\.layerscale$")
+
+
+def _validate_bora_sigma(
+    source: Path,
+    layer_id: int,
+    site: str,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sigma: torch.Tensor,
+) -> None:
+    if sigma.ndim != 3 or sigma.shape[0] != sigma.shape[1]:
+        raise ValueError(
+            f"{source}: layer {layer_id} {site} bora_sigma expects [b, b, r], "
+            f"got {tuple(sigma.shape)}"
+        )
+    blk, _, r = sigma.shape
+    if blk < 1 or r != a.shape[1] or r != b.shape[0]:
+        raise ValueError(
+            f"{source}: layer {layer_id} {site} bora_sigma shape {tuple(sigma.shape)} "
+            f"incompatible with A={tuple(a.shape)} B={tuple(b.shape)}"
+        )
+    if a.shape[0] % blk != 0 or b.shape[1] % blk != 0:
+        raise ValueError(
+            f"{source}: layer {layer_id} {site} BoRA blocks={blk} must divide "
+            f"in={a.shape[0]} and out={b.shape[1]}"
+        )
+
+
+def _validate_loop_mlp(
+    source: Path,
+    layer_id: int,
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+) -> LoopMLPWeights:
+    if w_gate.ndim != 2 or w_up.ndim != 2 or w_down.ndim != 2:
+        raise ValueError(
+            f"{source}: layer {layer_id} loop_mlp expects 2D weights, got "
+            f"gate={tuple(w_gate.shape)} up={tuple(w_up.shape)} down={tuple(w_down.shape)}"
+        )
+    if w_gate.shape != w_up.shape or w_down.shape != (w_gate.shape[1], w_gate.shape[0]):
+        raise ValueError(
+            f"{source}: layer {layer_id} loop_mlp shape mismatch: "
+            f"gate={tuple(w_gate.shape)} up={tuple(w_up.shape)} down={tuple(w_down.shape)}"
+        )
+    return LoopMLPWeights(w_gate=w_gate, w_up=w_up, w_down=w_down)
+
+
+def _extract_layerscale_pair(
+    t: torch.Tensor, source: Path, layer_id: int, pass_idx: int
+) -> tuple[float, float]:
+    tf = t.detach().to(torch.float32).reshape(-1)
+    if tf.numel() != 2:
+        raise ValueError(
+            f"{source}: layer {layer_id} p{pass_idx}.layerscale expects 2 elements, "
+            f"got {tuple(t.shape)}"
+        )
+    return (float(tf[0].item()), float(tf[1].item()))
+
+
 def _extract_layer_lora_from_loop_tensors(
     tensors: dict[str, torch.Tensor],
     part: str,
@@ -1258,6 +1897,10 @@ def _extract_layer_lora_from_loop_tensors(
     for layer_id in layer_ids:
         pfx = f"loop.{part}.blocks.{layer_id}."
         ll = LayerLoRA()
+        site_b_by_pass: dict[str, dict[int, torch.Tensor]] = {}
+        site_sigma: dict[str, torch.Tensor] = {}
+        site_sigma_by_pass: dict[str, dict[int, torch.Tensor]] = {}
+
         for site, sub in (
             ("wq_a", "attn.linears.wq_a"),
             ("wq_b", "attn.linears.wq_b"),
@@ -1267,12 +1910,66 @@ def _extract_layer_lora_from_loop_tensors(
             ("w3", "ffn.shared_experts.w3"),
             ("w2", "ffn.shared_experts.w2"),
             ("router_lora", "ffn.gate"),
+            ("indexer_weights_proj", "attn.indexer.weights_proj"),
         ):
-            ka, kb = f"{pfx}{sub}.lora_a", f"{pfx}{sub}.lora_b"
-            if ka in tensors and kb in tensors:
-                pair = (tensors[ka], tensors[kb])
+            ka = f"{pfx}{sub}.lora_a"
+            kb = f"{pfx}{sub}.lora_b"
+            if ka not in tensors:
+                continue
+            a = tensors[ka]
+            b_pass_map: dict[int, torch.Tensor] = {}
+            sub_p_pfx = f"{pfx}{sub}.p"
+            for k, v in tensors.items():
+                if k.startswith(sub_p_pfx) and k.endswith(".lora_b"):
+                    q_str = k[len(sub_p_pfx) : -len(".lora_b")]
+                    if q_str.isdigit():
+                        q = int(q_str)
+                        if q < 1:
+                            raise ValueError(
+                                f"{src}: layer {layer_id} {site} p{q}.lora_b pass must be >= 1"
+                            )
+                        _validate_lora_pair(src, layer_id, f"{site}.p{q}", (a, v))
+                        b_pass_map[q] = v
+            if kb in tensors:
+                pair = (a, tensors[kb])
                 _validate_lora_pair(src, layer_id, site, pair)
                 setattr(ll, site, pair)
+            elif b_pass_map:
+                setattr(ll, site, (a, b_pass_map[min(b_pass_map)]))
+            else:
+                continue
+            if b_pass_map:
+                site_b_by_pass[site] = b_pass_map
+
+            ref_b = getattr(ll, site)[1]
+            ks = f"{pfx}{sub}.bora_sigma"
+            if ks in tensors:
+                sig = tensors[ks].to(torch.float32)
+                _validate_bora_sigma(src, layer_id, site, a, ref_b, sig)
+                site_sigma[site] = sig
+            sig_pass_map: dict[int, torch.Tensor] = {}
+            for k, v in tensors.items():
+                if k.startswith(sub_p_pfx) and k.endswith(".bora_sigma"):
+                    q_str = k[len(sub_p_pfx) : -len(".bora_sigma")]
+                    if q_str.isdigit():
+                        q = int(q_str)
+                        if q < 1:
+                            raise ValueError(
+                                f"{src}: layer {layer_id} {site} p{q}.bora_sigma pass must be >= 1"
+                            )
+                        sig_q = v.to(torch.float32)
+                        _validate_bora_sigma(src, layer_id, f"{site}.p{q}", a, ref_b, sig_q)
+                        sig_pass_map[q] = sig_q
+            if sig_pass_map:
+                site_sigma_by_pass[site] = sig_pass_map
+
+        if site_b_by_pass:
+            ll.site_b_by_pass = site_b_by_pass
+        if site_sigma:
+            ll.site_sigma = site_sigma
+        if site_sigma_by_pass:
+            ll.site_sigma_by_pass = site_sigma_by_pass
+
         if f"{pfx}attn.linears.wo_a.g0.lora_a" in tensors:
             a_list = [
                 tensors[f"{pfx}attn.linears.wo_a.g{g}.lora_a"]
@@ -1284,12 +1981,67 @@ def _extract_layer_lora_from_loop_tensors(
             ]
             ll.wo_a = (torch.stack(a_list, dim=0), torch.stack(b_list, dim=0))
             _validate_lora_pair(src, layer_id, "wo_a", ll.wo_a)
+
+        if f"{pfx}loop_mlp.w_gate" in tensors:
+            ll.loop_mlp = _validate_loop_mlp(
+                src,
+                layer_id,
+                tensors[f"{pfx}loop_mlp.w_gate"],
+                tensors[f"{pfx}loop_mlp.w_up"],
+                tensors[f"{pfx}loop_mlp.w_down"],
+            )
+
         if f"{pfx}ffn.gate.router_bias" in tensors:
             ll.router_bias = tensors[f"{pfx}ffn.gate.router_bias"].to(torch.float32)
+        rb_by_pass: dict[int, torch.Tensor] = {}
+        qt_by_pass: dict[int, torch.Tensor] = {}
+        ls_by_pass: dict[int, tuple[float, float]] = {}
+        for k, v in tensors.items():
+            if not k.startswith(pfx):
+                continue
+            rel = k[len(pfx) :]
+            m_rb = _PASS_ROUTER_BIAS_RE.search(rel)
+            if m_rb is not None:
+                q = int(m_rb.group(1))
+                if q < 1:
+                    raise ValueError(
+                        f"{src}: layer {layer_id} per-pass router_bias pass must be >= 1, got {q}"
+                    )
+                rb_by_pass[q] = v.to(torch.float32)
+            m_qt = _PASS_Q_TEMP_RE.search(rel)
+            if m_qt is not None:
+                q = int(m_qt.group(1))
+                if q < 1:
+                    raise ValueError(
+                        f"{src}: layer {layer_id} per-pass q_temp pass must be >= 1, got {q}"
+                    )
+                qt_by_pass[q] = v.to(torch.float32)
+            m_ls = _PASS_LAYERSCALE_RE.search(rel)
+            if m_ls is not None:
+                q = int(m_ls.group(1))
+                if q < 1:
+                    raise ValueError(
+                        f"{src}: layer {layer_id} per-pass layerscale pass must be >= 1, got {q}"
+                    )
+                ls_by_pass[q] = _extract_layerscale_pair(v, src, layer_id, q)
+        if rb_by_pass:
+            ll.router_bias_by_pass = rb_by_pass
+        if qt_by_pass:
+            ll.q_temp_by_pass = qt_by_pass
+        if ls_by_pass:
+            ll.layerscale_by_pass = ls_by_pass
         if f"{pfx}attn_norm.delta_weight" in tensors:
             ll.attn_norm_delta = tensors[f"{pfx}attn_norm.delta_weight"].to(torch.float32)
         if f"{pfx}ffn_norm.delta_weight" in tensors:
             ll.ffn_norm_delta = tensors[f"{pfx}ffn_norm.delta_weight"].to(torch.float32)
+        for attr, sub in (
+            ("mhc_attn_base_delta", "mhc.attn_base_delta"),
+            ("mhc_attn_scale_delta", "mhc.attn_scale_delta"),
+            ("mhc_ffn_base_delta", "mhc.ffn_base_delta"),
+            ("mhc_ffn_scale_delta", "mhc.ffn_scale_delta"),
+        ):
+            if f"{pfx}{sub}" in tensors:
+                setattr(ll, attr, tensors[f"{pfx}{sub}"].to(torch.float32))
         if f"{pfx}tau_lora_scale" in tensors:
             ll.tau_lora_scale = _extract_tau_scale(
                 tensors[f"{pfx}tau_lora_scale"], src, layer_id
@@ -1315,6 +2067,15 @@ _TARGET_TO_ATTR: dict[str, str] = {
     "gate": "router_lora",
     "attn_norm": "attn_norm_delta",
     "ffn_norm": "ffn_norm_delta",
+    "mhc_attn_base": "mhc_attn_base_delta",
+    "mhc_attn_scale": "mhc_attn_scale_delta",
+    "mhc_ffn_base": "mhc_ffn_base_delta",
+    "mhc_ffn_scale": "mhc_ffn_scale_delta",
+    "indexer_weights_proj": "indexer_weights_proj",
+    "weights_proj": "indexer_weights_proj",
+    "loop_mlp": "loop_mlp",
+    "q_temp": "q_temp_by_pass",
+    "layerscale": "layerscale_by_pass",
     "tau_lora_scale": "tau_lora_scale",
 }
 
@@ -1380,6 +2141,94 @@ def _extract_layer_lora_from_sushi_adapter(
                     return (a, b)
             return None
 
+        def find_site_with_pass_and_bora(
+            site: str,
+            patterns: tuple[str, ...],
+        ) -> tuple[
+            tuple[torch.Tensor, torch.Tensor] | None,
+            dict[int, torch.Tensor],
+            torch.Tensor | None,
+            dict[int, torch.Tensor],
+        ]:
+            for pat in patterns:
+                ka = next(
+                    (
+                        k
+                        for k in layer_keys
+                        if k.endswith(f"{pat}.lora_A.weight")
+                        or k.endswith(f"{pat}.lora_a")
+                    ),
+                    None,
+                )
+                if ka is None:
+                    continue
+                transposed = ka.endswith(".lora_A.weight")
+                a = layer_keys[ka]
+                if transposed:
+                    a = a.t().contiguous()
+                kb_shared = next(
+                    (
+                        k
+                        for k in layer_keys
+                        if k.endswith(f"{pat}.lora_B.weight")
+                        or k.endswith(f"{pat}.lora_b")
+                    ),
+                    None,
+                )
+                b_pass_map: dict[int, torch.Tensor] = {}
+                pass_b_re = re.compile(
+                    rf"(?:^|\.){re.escape(pat)}\.p(\d+)\.(lora_b|lora_B\.weight)$"
+                )
+                for k, v in layer_keys.items():
+                    m = pass_b_re.search(k)
+                    if m is not None:
+                        q = int(m.group(1))
+                        if q < 1:
+                            raise ValueError(
+                                f"{adapter_dir}: layer {layer_id} {site} p{q}.lora_b pass must be >= 1"
+                            )
+                        bq = v.t().contiguous() if m.group(2).endswith(".weight") else v
+                        _validate_lora_pair(adapter_dir, layer_id, f"{site}.p{q}", (a, bq))
+                        b_pass_map[q] = bq
+                if kb_shared is not None:
+                    b_shared = layer_keys[kb_shared]
+                    if kb_shared.endswith(".lora_B.weight"):
+                        b_shared = b_shared.t().contiguous()
+                    pair = (a, b_shared)
+                elif b_pass_map:
+                    pair = (a, b_pass_map[min(b_pass_map)])
+                else:
+                    continue
+
+                ref_b = pair[1]
+                ks = next(
+                    (k for k in layer_keys if k.endswith(f"{pat}.bora_sigma")),
+                    None,
+                )
+                sig_shared = None
+                if ks is not None:
+                    sig_shared = layer_keys[ks].to(torch.float32)
+                    _validate_bora_sigma(adapter_dir, layer_id, site, a, ref_b, sig_shared)
+                sig_pass_map: dict[int, torch.Tensor] = {}
+                pass_sig_re = re.compile(
+                    rf"(?:^|\.){re.escape(pat)}\.p(\d+)\.bora_sigma$"
+                )
+                for k, v in layer_keys.items():
+                    m = pass_sig_re.search(k)
+                    if m is not None:
+                        q = int(m.group(1))
+                        if q < 1:
+                            raise ValueError(
+                                f"{adapter_dir}: layer {layer_id} {site} p{q}.bora_sigma pass must be >= 1"
+                            )
+                        sig_q = v.to(torch.float32)
+                        _validate_bora_sigma(
+                            adapter_dir, layer_id, f"{site}.p{q}", a, ref_b, sig_q
+                        )
+                        sig_pass_map[q] = sig_q
+                return pair, b_pass_map, sig_shared, sig_pass_map
+            return None, {}, None, {}
+
         def find_tensor(patterns: tuple[str, ...]) -> torch.Tensor | None:
             for pat in patterns:
                 k = next((key for key in layer_keys if key.endswith(pat)), None)
@@ -1387,20 +2236,52 @@ def _extract_layer_lora_from_sushi_adapter(
                     return layer_keys[k]
             return None
 
-        ll.wq_a = find_pair(("attn.linears.wq_a", "attn.wq_a", "self_attn.wq_a"))
-        ll.wq_b = find_pair(("attn.linears.wq_b", "attn.wq_b", "self_attn.wq_b"))
-        ll.wkv = find_pair(("attn.linears.wkv", "attn.wkv", "self_attn.wkv"))
-        ll.wo_b = find_pair(("attn.linears.wo_b", "attn.wo_b", "self_attn.wo_b"))
-        ll.w1 = find_pair(
-            ("ffn.shared_experts.w1", "mlp.shared_experts.gate_proj", "ffn.shexp_w1")
-        )
-        ll.w3 = find_pair(
-            ("ffn.shared_experts.w3", "mlp.shared_experts.up_proj", "ffn.shexp_w3")
-        )
-        ll.w2 = find_pair(
-            ("ffn.shared_experts.w2", "mlp.shared_experts.down_proj", "ffn.shexp_w2")
-        )
-        ll.router_lora = find_pair(("ffn.gate", "mlp.gate"))
+        site_b_by_pass: dict[str, dict[int, torch.Tensor]] = {}
+        site_sigma: dict[str, torch.Tensor] = {}
+        site_sigma_by_pass: dict[str, dict[int, torch.Tensor]] = {}
+        for site, pats in (
+            ("wq_a", ("attn.linears.wq_a", "attn.wq_a", "self_attn.wq_a")),
+            ("wq_b", ("attn.linears.wq_b", "attn.wq_b", "self_attn.wq_b")),
+            ("wkv", ("attn.linears.wkv", "attn.wkv", "self_attn.wkv")),
+            ("wo_b", ("attn.linears.wo_b", "attn.wo_b", "self_attn.wo_b")),
+            (
+                "w1",
+                ("ffn.shared_experts.w1", "mlp.shared_experts.gate_proj", "ffn.shexp_w1"),
+            ),
+            (
+                "w3",
+                ("ffn.shared_experts.w3", "mlp.shared_experts.up_proj", "ffn.shexp_w3"),
+            ),
+            (
+                "w2",
+                ("ffn.shared_experts.w2", "mlp.shared_experts.down_proj", "ffn.shexp_w2"),
+            ),
+            ("router_lora", ("ffn.gate", "mlp.gate")),
+            (
+                "indexer_weights_proj",
+                (
+                    "attn.indexer.weights_proj",
+                    "self_attn.indexer.weights_proj",
+                    "indexer.weights_proj",
+                ),
+            ),
+        ):
+            pair, b_pmap, sig_s, sig_pmap = find_site_with_pass_and_bora(site, pats)
+            if pair is not None:
+                setattr(ll, site, pair)
+                if b_pmap:
+                    site_b_by_pass[site] = b_pmap
+                if sig_s is not None:
+                    site_sigma[site] = sig_s
+                if sig_pmap:
+                    site_sigma_by_pass[site] = sig_pmap
+
+        if site_b_by_pass:
+            ll.site_b_by_pass = site_b_by_pass
+        if site_sigma:
+            ll.site_sigma = site_sigma
+        if site_sigma_by_pass:
+            ll.site_sigma_by_pass = site_sigma_by_pass
 
         g0 = find_pair(("attn.linears.wo_a.g0", "attn.wo_a.g0", "attn.wo_a_0"))
         if g0 is not None:
@@ -1417,9 +2298,55 @@ def _extract_layer_lora_from_sushi_adapter(
                 b_list.append(gp[1])
             ll.wo_a = (torch.stack(a_list, dim=0), torch.stack(b_list, dim=0))
 
+        lm_gate = find_tensor(("loop_mlp.w_gate",))
+        if lm_gate is not None:
+            lm_up = find_tensor(("loop_mlp.w_up",))
+            lm_down = find_tensor(("loop_mlp.w_down",))
+            if lm_up is None or lm_down is None:
+                raise ValueError(
+                    f"{adapter_dir}: layer {layer_id} loop_mlp missing w_up or w_down"
+                )
+            ll.loop_mlp = _validate_loop_mlp(
+                adapter_dir, layer_id, lm_gate, lm_up, lm_down
+            )
+
         rb = find_tensor(("ffn.gate.router_bias", "mlp.gate.router_bias"))
         if rb is not None:
             ll.router_bias = rb.to(torch.float32)
+        rb_by_pass: dict[int, torch.Tensor] = {}
+        qt_by_pass: dict[int, torch.Tensor] = {}
+        ls_by_pass: dict[int, tuple[float, float]] = {}
+        for k, v in layer_keys.items():
+            m_rb = _PASS_ROUTER_BIAS_RE.search(k)
+            if m_rb is not None:
+                q = int(m_rb.group(1))
+                if q < 1:
+                    raise ValueError(
+                        f"{adapter_dir}: layer {layer_id} per-pass router_bias pass must be >= 1, got {q}"
+                    )
+                rb_by_pass[q] = v.to(torch.float32)
+            m_qt = _PASS_Q_TEMP_RE.search(k)
+            if m_qt is not None:
+                q = int(m_qt.group(1))
+                if q < 1:
+                    raise ValueError(
+                        f"{adapter_dir}: layer {layer_id} per-pass q_temp pass must be >= 1, got {q}"
+                    )
+                qt_by_pass[q] = v.to(torch.float32)
+            m_ls = _PASS_LAYERSCALE_RE.search(k)
+            if m_ls is not None:
+                q = int(m_ls.group(1))
+                if q < 1:
+                    raise ValueError(
+                        f"{adapter_dir}: layer {layer_id} per-pass layerscale pass must be >= 1, got {q}"
+                    )
+                ls_by_pass[q] = _extract_layerscale_pair(v, adapter_dir, layer_id, q)
+        if rb_by_pass:
+            ll.router_bias_by_pass = rb_by_pass
+        if qt_by_pass:
+            ll.q_temp_by_pass = qt_by_pass
+        if ls_by_pass:
+            ll.layerscale_by_pass = ls_by_pass
         ad = find_tensor(("attn_norm.delta_weight", "input_layernorm.delta_weight"))
         if ad is not None:
             ll.attn_norm_delta = ad.to(torch.float32)
@@ -1428,6 +2355,27 @@ def _extract_layer_lora_from_sushi_adapter(
         )
         if fd is not None:
             ll.ffn_norm_delta = fd.to(torch.float32)
+        for attr, pats in (
+            (
+                "mhc_attn_base_delta",
+                ("mhc.attn_base_delta", "hc_attn_base.delta", "hc_attn_base_delta"),
+            ),
+            (
+                "mhc_attn_scale_delta",
+                ("mhc.attn_scale_delta", "hc_attn_scale.delta", "hc_attn_scale_delta"),
+            ),
+            (
+                "mhc_ffn_base_delta",
+                ("mhc.ffn_base_delta", "hc_ffn_base.delta", "hc_ffn_base_delta"),
+            ),
+            (
+                "mhc_ffn_scale_delta",
+                ("mhc.ffn_scale_delta", "hc_ffn_scale.delta", "hc_ffn_scale_delta"),
+            ),
+        ):
+            t_mhc = find_tensor(pats)
+            if t_mhc is not None:
+                setattr(ll, attr, t_mhc.to(torch.float32))
         ts = find_tensor(("tau_lora_scale",))
         if ts is not None:
             ll.tau_lora_scale = _extract_tau_scale(ts, adapter_dir, layer_id)
@@ -1442,6 +2390,7 @@ def _extract_layer_lora_from_sushi_adapter(
             "w3",
             "w2",
             "router_lora",
+            "indexer_weights_proj",
         ):
             _validate_lora_pair(adapter_dir, layer_id, site, getattr(ll, site))
 
@@ -1456,7 +2405,10 @@ def _extract_layer_lora_from_sushi_adapter(
             attr = _TARGET_TO_ATTR.get(tgt)
             if attr is None:
                 raise ValueError(f"unsupported LoRA target {tgt!r} in {adapter_dir}")
-            if getattr(ll, attr) is None:
+            present = getattr(ll, attr) is not None or (
+                attr == "router_bias" and bool(ll.router_bias_by_pass)
+            )
+            if not present:
                 raise ValueError(
                     f"expected LoRA target {tgt!r} (attr={attr}) missing for layer "
                     f"{layer_id} in {adapter_dir}"
@@ -1490,6 +2442,8 @@ def _load_from_trainer_loop_dir(loop_dir: Path) -> LoopAdapterBundle:
             f"{loop_dir}: unsupported entry_gate_mode {entry_gate_mode!r}"
         )
     entry_gs_bias = float(spec.get("entry_gs_bias", DEFAULT_RLT_GS_BIAS))
+    entry_swiglu = bool(spec.get("entry_swiglu", False))
+    entry_ortho_inj = bool(spec.get("entry_ortho_inj", False))
 
     entries: dict[int, WorkspaceEntryWeights] = {}
     hc_mult: int | None = None
@@ -1500,6 +2454,14 @@ def _load_from_trainer_loop_dir(loop_dir: Path) -> LoopAdapterBundle:
         gm_key = f"loop.entry.p{q}.gm"
         gm = tensors[gm_key].to(torch.float32) if gm_key in tensors else None
         a = tensors[f"loop.entry.p{q}.a"].to(torch.float32)
+        a_up_key = f"loop.entry.p{q}.a_up"
+        a_up = tensors[a_up_key].to(torch.float32) if a_up_key in tensors else None
+        if entry_swiglu and a_up is None:
+            raise ValueError(
+                f"{loop_dir}: entry_swiglu=True but {a_up_key!r} is missing"
+            )
+        if a_up is not None:
+            entry_swiglu = True
         b = tensors[f"loop.entry.p{q}.b"].to(torch.float32)
         h_loop_key = f"loop.entry.p{q}.h_loop"
         h_loop_logits = (
@@ -1550,6 +2512,7 @@ def _load_from_trainer_loop_dir(loop_dir: Path) -> LoopAdapterBundle:
             norm_a=norm_a,
             pre_beta=pre_beta,
             tau_gs_delta=tau_gs_delta,
+            a_up=a_up,
         )
         is_zero = (
             bool(torch.count_nonzero(gs) == 0 and (gm is None or torch.count_nonzero(gm) == 0))
@@ -1569,6 +2532,8 @@ def _load_from_trainer_loop_dir(loop_dir: Path) -> LoopAdapterBundle:
             norm_a=norm_a,
             pre_beta=pre_beta,
             tau_gs_delta=tau_gs_delta,
+            a_up=a_up,
+            ortho_inj=entry_ortho_inj,
         )
 
     assert hc_mult is not None and hidden_size is not None and entry_rank is not None
@@ -1621,6 +2586,8 @@ def _load_from_trainer_loop_dir(loop_dir: Path) -> LoopAdapterBundle:
         entry_gate_mode=entry_gate_mode,
         entry_gs_bias=entry_gs_bias,
         halt_weights=halt_weights,
+        entry_swiglu=entry_swiglu,
+        entry_ortho_inj=entry_ortho_inj,
     )
 
 
@@ -1638,6 +2605,8 @@ def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
             f"{export_dir / 'loop.json'}: unsupported entry_gate_mode {entry_gate_mode!r}"
         )
     entry_gs_bias = float(meta.get("entry_gs_bias", DEFAULT_RLT_GS_BIAS))
+    entry_swiglu = bool(meta.get("entry_swiglu", False))
+    entry_ortho_inj = bool(meta.get("entry_ortho_inj", False))
 
     entry_path = export_dir / "entry.safetensors"
     _verify_sha256(entry_path, meta.get("entry_sha256"), "entry_sha256")
@@ -1661,6 +2630,14 @@ def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
         gm_key = f"entry.p{q}.gm"
         gm = et[gm_key].to(torch.float32) if gm_key in et else None
         a = et[f"entry.p{q}.a"].to(torch.float32)
+        a_up_key = f"entry.p{q}.a_up"
+        a_up = et[a_up_key].to(torch.float32) if a_up_key in et else None
+        if entry_swiglu and a_up is None:
+            raise ValueError(
+                f"{export_dir}: entry_swiglu=True but {a_up_key!r} is missing"
+            )
+        if a_up is not None:
+            entry_swiglu = True
         b = et[f"entry.p{q}.b"].to(torch.float32)
         h_loop_logits = (
             et[f"entry.p{q}.h_loop"].to(torch.float32)
@@ -1703,6 +2680,7 @@ def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
             norm_a=norm_a,
             pre_beta=pre_beta,
             tau_gs_delta=tau_gs_delta,
+            a_up=a_up,
         )
         inferred_entry_rank = max(inferred_entry_rank, int(a.shape[1]))
         is_zero = (
@@ -1723,6 +2701,8 @@ def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
             norm_a=norm_a,
             pre_beta=pre_beta,
             tau_gs_delta=tau_gs_delta,
+            a_up=a_up,
+            ortho_inj=entry_ortho_inj,
         )
 
     adapters_meta = meta.get("adapters") or {}
@@ -1791,6 +2771,8 @@ def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
         entry_gate_mode=entry_gate_mode,
         entry_gs_bias=entry_gs_bias,
         halt_weights=halt_weights,
+        entry_swiglu=entry_swiglu,
+        entry_ortho_inj=entry_ortho_inj,
     )
 
 
@@ -1810,8 +2792,93 @@ def load_loop_bundle(path: str | Path, *, zero: bool = False) -> LoopAdapterBund
     return bundle.zeroed() if zero else bundle
 
 
+def _shard_bora_column(
+    b_mat: torch.Tensor,
+    sigma: torch.Tensor,
+    *,
+    in_total: int,
+    start: int,
+    width: int,
+) -> tuple[torch.Tensor, torch.Tensor, BoRAShardSpec]:
+    """Shard ColumnParallel BoRA ``B`` and ``sigma`` with zero extra AllReduces."""
+    b_total = int(sigma.shape[0])
+    out_total = int(b_mat.shape[1])
+    in_blk = in_total // b_total
+    out_blk = out_total // b_total
+    if start % out_blk == 0 and width % out_blk == 0 and start + width <= out_total:
+        i0 = start // out_blk
+        i1 = (start + width) // out_blk
+        b_local = b_mat[:, start : start + width].contiguous()
+        sig_local = sigma[i0:i1, :, :].contiguous()
+        spec = BoRAShardSpec(b_total=b_total, in_blk=in_blk, out_blk=out_blk)
+        return b_local, sig_local, spec
+
+    valid_lo = min(start, out_total)
+    valid_hi = min(start + width, out_total)
+    slen = max(0, valid_hi - valid_lo)
+    if slen == 0:
+        b_local = b_mat.new_zeros((b_mat.shape[0], out_blk))
+        sig_local = sigma.new_zeros((1, b_total, sigma.shape[2]))
+        spec = BoRAShardSpec(
+            b_total=b_total,
+            in_blk=in_blk,
+            out_blk=out_blk,
+            out_slice=(0, 0, width),
+        )
+        return b_local, sig_local, spec
+
+    i0 = valid_lo // out_blk
+    i1 = (valid_hi + out_blk - 1) // out_blk
+    b_local = b_mat[:, i0 * out_blk : i1 * out_blk].contiguous()
+    sig_local = sigma[i0:i1, :, :].contiguous()
+    spec = BoRAShardSpec(
+        b_total=b_total,
+        in_blk=in_blk,
+        out_blk=out_blk,
+        out_slice=(valid_lo - i0 * out_blk, slen, width),
+    )
+    return b_local, sig_local, spec
+
+
+def _shard_bora_row(
+    sigma: torch.Tensor,
+    *,
+    in_total: int,
+    out_total: int,
+    start: int,
+    width: int,
+) -> tuple[torch.Tensor, BoRAShardSpec]:
+    """Shard RowParallel BoRA ``sigma`` with zero extra AllReduces."""
+    b_total = int(sigma.shape[0])
+    in_blk = in_total // b_total
+    out_blk = out_total // b_total
+    if start % in_blk == 0 and width % in_blk == 0 and start + width <= in_total:
+        j0 = start // in_blk
+        j1 = (start + width) // in_blk
+        sig_local = sigma[:, j0:j1, :].contiguous()
+        spec = BoRAShardSpec(b_total=b_total, in_blk=in_blk, out_blk=out_blk)
+        return sig_local, spec
+
+    spans: list[tuple[int, int, int]] = []
+    valid_hi = min(start + width, in_total)
+    for gj in range(b_total):
+        blk_lo = gj * in_blk
+        blk_hi = blk_lo + in_blk
+        ov_lo = max(start, blk_lo)
+        ov_hi = min(valid_hi, blk_hi)
+        if ov_lo < ov_hi:
+            spans.append((ov_lo - start, ov_hi - start, gj))
+    spec = BoRAShardSpec(
+        b_total=b_total,
+        in_blk=in_blk,
+        out_blk=out_blk,
+        in_spans=tuple(spans),
+    )
+    return sigma.contiguous(), spec
+
+
 class ShardedLayerLoRA:
-    """TP-sharded, device-resident LoRA weights for one DeepSeek-V4.1 layer.
+    """TP-sharded, device-resident LoRA/BoRA/LoopMLP weights for one DeepSeek-V4.1 layer.
 
     Handles both even TP group splits (TP=1, 2, 4, 8) and padded/trimmed group
     splits (TP=3 rank 2 trimmed from 3 -> 2 groups, TP=6 ranks 4-5 trimmed to 0
@@ -1819,8 +2886,10 @@ class ShardedLayerLoRA:
     and its active width from ``local_groups``.
 
     Supports per-site variable ranks, missing sites (e.g. ``wo_a``/``wq_b`` absent),
-    optional ``router_lora``, and ``lora_dtype`` (``torch.float32`` default or
-    ``torch.bfloat16`` for 2x bandwidth reduction with FP32 accumulation).
+    optional ``router_lora``, pass-split ``B_p`` (HydraLoRA), TP-sharded ``BoRA``
+    with zero extra AllReduces, ``LoopSwiGLU``, per-pass ``q_temp``, and
+    ``lora_dtype`` (``torch.float32`` default or ``torch.bfloat16`` for 2x
+    bandwidth reduction with FP32 accumulation).
     """
 
     def __init__(
@@ -1847,20 +2916,176 @@ class ShardedLayerLoRA:
         self.scale = float(scale)
         self.lora_dtype = lora_dtype
         self.use_tilelang = bool(use_tilelang)
+        self.site_b_by_pass: dict[str, dict[int, torch.Tensor]] = {}
+        self.site_sigma: dict[str, torch.Tensor] = {}
+        self.site_sigma_by_pass: dict[str, dict[int, torch.Tensor]] = {}
+        self.site_bora_spec: dict[str, BoRAShardSpec] = {}
+        self.loop_mlp: ShardedLoopMLP | None = None
+        self.q_temp_scale_by_pass: dict[int, torch.Tensor] = {}
+
+        raw_b_by_pass = raw.site_b_by_pass or {}
+        raw_sigma = raw.site_sigma or {}
+        raw_sigma_by_pass = raw.site_sigma_by_pass or {}
 
         def mv_f32(t: torch.Tensor) -> torch.Tensor:
             return t.to(device=device, dtype=torch.float32).contiguous()
 
-        self.wq_a = (
-            None if raw.wq_a is None else (mv_f32(raw.wq_a[0]), mv_f32(raw.wq_a[1]))
-        )
-        self.wkv = (
-            None if raw.wkv is None else (mv_f32(raw.wkv[0]), mv_f32(raw.wkv[1]))
-        )
-        self.router_lora = (
-            None
-            if raw.router_lora is None
-            else (mv_f32(raw.router_lora[0]), mv_f32(raw.router_lora[1]))
+        def _ref_sigma(site: str) -> torch.Tensor | None:
+            if site in raw_sigma:
+                return raw_sigma[site]
+            pmap = raw_sigma_by_pass.get(site)
+            if pmap:
+                return pmap[min(pmap)]
+            return None
+
+        def _bind_replicated_site(
+            site: str, pair: tuple[torch.Tensor, torch.Tensor] | None
+        ) -> tuple[torch.Tensor, torch.Tensor] | None:
+            if pair is None:
+                return None
+            a_raw, b_raw = pair
+            if site in raw_b_by_pass:
+                self.site_b_by_pass[site] = {
+                    q: mv_f32(bq) for q, bq in sorted(raw_b_by_pass[site].items())
+                }
+            ref_sig = _ref_sigma(site)
+            if ref_sig is not None:
+                b_total = int(ref_sig.shape[0])
+                self.site_bora_spec[site] = BoRAShardSpec(
+                    b_total=b_total,
+                    in_blk=int(a_raw.shape[0]) // b_total,
+                    out_blk=int(b_raw.shape[1]) // b_total,
+                )
+                if site in raw_sigma:
+                    self.site_sigma[site] = mv_f32(raw_sigma[site])
+                if site in raw_sigma_by_pass:
+                    self.site_sigma_by_pass[site] = {
+                        q: mv_f32(sq)
+                        for q, sq in sorted(raw_sigma_by_pass[site].items())
+                    }
+            return (mv_f32(a_raw), mv_f32(b_raw))
+
+        def _bind_column_site(
+            site: str,
+            pair: tuple[torch.Tensor, torch.Tensor] | None,
+            *,
+            start: int,
+            width: int,
+            total_padded: int,
+        ) -> tuple[torch.Tensor, torch.Tensor] | None:
+            if pair is None:
+                return None
+            a_raw, b_raw = pair
+            ref_sig = _ref_sigma(site)
+            if ref_sig is not None:
+                b_shard, _, spec = _shard_bora_column(
+                    b_raw,
+                    ref_sig,
+                    in_total=int(a_raw.shape[0]),
+                    start=start,
+                    width=width,
+                )
+                self.site_bora_spec[site] = spec
+                if site in raw_b_by_pass:
+                    self.site_b_by_pass[site] = {
+                        q: mv_f32(
+                            _shard_bora_column(
+                                bq,
+                                ref_sig,
+                                in_total=int(a_raw.shape[0]),
+                                start=start,
+                                width=width,
+                            )[0]
+                        )
+                        for q, bq in sorted(raw_b_by_pass[site].items())
+                    }
+                if site in raw_sigma:
+                    _, sig_shard, _ = _shard_bora_column(
+                        b_raw,
+                        raw_sigma[site],
+                        in_total=int(a_raw.shape[0]),
+                        start=start,
+                        width=width,
+                    )
+                    self.site_sigma[site] = mv_f32(sig_shard)
+                if site in raw_sigma_by_pass:
+                    self.site_sigma_by_pass[site] = {
+                        q: mv_f32(
+                            _shard_bora_column(
+                                b_raw,
+                                sq,
+                                in_total=int(a_raw.shape[0]),
+                                start=start,
+                                width=width,
+                            )[1]
+                        )
+                        for q, sq in sorted(raw_sigma_by_pass[site].items())
+                    }
+                return (mv_f32(a_raw), mv_f32(b_shard))
+
+            b_shard = pad_and_slice_column(b_raw, start, width, total_padded)
+            if site in raw_b_by_pass:
+                self.site_b_by_pass[site] = {
+                    q: mv_f32(pad_and_slice_column(bq, start, width, total_padded))
+                    for q, bq in sorted(raw_b_by_pass[site].items())
+                }
+            return (mv_f32(a_raw), mv_f32(b_shard))
+
+        def _bind_row_site(
+            site: str,
+            pair: tuple[torch.Tensor, torch.Tensor] | None,
+            *,
+            start: int,
+            width: int,
+            total_padded: int,
+        ) -> tuple[torch.Tensor, torch.Tensor] | None:
+            if pair is None:
+                return None
+            a_raw, b_raw = pair
+            a_shard = pad_and_slice_row(a_raw, start, width, total_padded)
+            if site in raw_b_by_pass:
+                self.site_b_by_pass[site] = {
+                    q: mv_f32(bq) for q, bq in sorted(raw_b_by_pass[site].items())
+                }
+            ref_sig = _ref_sigma(site)
+            if ref_sig is not None:
+                _, spec = _shard_bora_row(
+                    ref_sig,
+                    in_total=int(a_raw.shape[0]),
+                    out_total=int(b_raw.shape[1]),
+                    start=start,
+                    width=width,
+                )
+                self.site_bora_spec[site] = spec
+                if site in raw_sigma:
+                    sig_shard, _ = _shard_bora_row(
+                        raw_sigma[site],
+                        in_total=int(a_raw.shape[0]),
+                        out_total=int(b_raw.shape[1]),
+                        start=start,
+                        width=width,
+                    )
+                    self.site_sigma[site] = mv_f32(sig_shard)
+                if site in raw_sigma_by_pass:
+                    self.site_sigma_by_pass[site] = {
+                        q: mv_f32(
+                            _shard_bora_row(
+                                sq,
+                                in_total=int(a_raw.shape[0]),
+                                out_total=int(b_raw.shape[1]),
+                                start=start,
+                                width=width,
+                            )[0]
+                        )
+                        for q, sq in sorted(raw_sigma_by_pass[site].items())
+                    }
+            return (mv_f32(a_shard), mv_f32(b_raw))
+
+        self.wq_a = _bind_replicated_site("wq_a", raw.wq_a)
+        self.wkv = _bind_replicated_site("wkv", raw.wkv)
+        self.router_lora = _bind_replicated_site("router_lora", raw.router_lora)
+        self.indexer_weights_proj = _bind_replicated_site(
+            "indexer_weights_proj", raw.indexer_weights_proj
         )
 
         g0 = tp_rank * padded_local_groups
@@ -1869,15 +3094,12 @@ class ShardedLayerLoRA:
 
         if raw.wq_b is not None and local_groups > 0:
             group_q_dim = heads_per_group * head_dim
-            b_shard = pad_and_slice_column(
-                raw.wq_b[1],
+            self.wq_b: tuple[torch.Tensor, torch.Tensor] | None = _bind_column_site(
+                "wq_b",
+                raw.wq_b,
                 start=g0 * group_q_dim,
                 width=local_groups * group_q_dim,
                 total_padded=total_padded_groups * group_q_dim,
-            )
-            self.wq_b: tuple[torch.Tensor, torch.Tensor] | None = (
-                mv_f32(raw.wq_b[0]),
-                mv_f32(b_shard),
             )
         else:
             self.wq_b = None
@@ -1904,18 +3126,31 @@ class ShardedLayerLoRA:
             self.wo_a = None
 
         if raw.wo_b is not None and local_groups > 0:
-            a_shard = pad_and_slice_row(
-                raw.wo_b[0],
+            self.wo_b: tuple[torch.Tensor, torch.Tensor] | None = _bind_row_site(
+                "wo_b",
+                raw.wo_b,
                 start=g0 * o_lora_rank,
                 width=local_groups * o_lora_rank,
                 total_padded=total_padded_groups * o_lora_rank,
             )
-            self.wo_b: tuple[torch.Tensor, torch.Tensor] | None = (
-                mv_f32(a_shard),
-                mv_f32(raw.wo_b[1]),
-            )
         else:
             self.wo_b = None
+
+        if raw.q_temp_by_pass and local_groups > 0:
+            h0 = g0 * heads_per_group
+            local_heads = local_groups * heads_per_group
+            total_padded_heads = total_padded_groups * heads_per_group
+            for q, qt_raw in sorted(raw.q_temp_by_pass.items()):
+                qt = qt_raw.to(torch.float32).reshape(-1)
+                target = max(int(qt.shape[0]), h0 + local_heads, total_padded_heads)
+                if qt.shape[0] < target:
+                    qt = torch.cat((qt, qt.new_zeros((target - qt.shape[0],))), dim=0)
+                qt_local = (1.0 + qt[h0 : h0 + local_heads]).to(
+                    device=device, dtype=torch.float32
+                )
+                self.q_temp_scale_by_pass[q] = qt_local.reshape(
+                    1, local_heads, 1
+                ).contiguous()
 
         self.w1: tuple[torch.Tensor, torch.Tensor] | None = None
         self.w3: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -1929,32 +3164,57 @@ class ShardedLayerLoRA:
             total_padded_inter = tp_size * shexp_local_inter
             inter_start = tp_rank * shexp_local_inter
             if raw.w1 is not None:
-                self.w1 = (
-                    mv_f32(raw.w1[0]),
-                    mv_f32(
-                        pad_and_slice_column(
-                            raw.w1[1], inter_start, shexp_local_inter, total_padded_inter
-                        )
-                    ),
+                self.w1 = _bind_column_site(
+                    "w1",
+                    raw.w1,
+                    start=inter_start,
+                    width=shexp_local_inter,
+                    total_padded=total_padded_inter,
                 )
             if raw.w3 is not None:
-                self.w3 = (
-                    mv_f32(raw.w3[0]),
-                    mv_f32(
-                        pad_and_slice_column(
-                            raw.w3[1], inter_start, shexp_local_inter, total_padded_inter
-                        )
-                    ),
+                self.w3 = _bind_column_site(
+                    "w3",
+                    raw.w3,
+                    start=inter_start,
+                    width=shexp_local_inter,
+                    total_padded=total_padded_inter,
                 )
             if raw.w2 is not None:
-                self.w2 = (
-                    mv_f32(
-                        pad_and_slice_row(
-                            raw.w2[0], inter_start, shexp_local_inter, total_padded_inter
-                        )
-                    ),
-                    mv_f32(raw.w2[1]),
+                self.w2 = _bind_row_site(
+                    "w2",
+                    raw.w2,
+                    start=inter_start,
+                    width=shexp_local_inter,
+                    total_padded=total_padded_inter,
                 )
+
+        if raw.loop_mlp is not None:
+            d_mid = int(raw.loop_mlp.w_gate.shape[1])
+            d_local = math.ceil(d_mid / tp_size)
+            total_padded_mid = tp_size * d_local
+            mid_start = tp_rank * d_local
+            w_gate = mv_f32(
+                pad_and_slice_column(
+                    raw.loop_mlp.w_gate, mid_start, d_local, total_padded_mid
+                )
+            )
+            w_up = mv_f32(
+                pad_and_slice_column(
+                    raw.loop_mlp.w_up, mid_start, d_local, total_padded_mid
+                )
+            )
+            w_down = mv_f32(
+                pad_and_slice_row(
+                    raw.loop_mlp.w_down, mid_start, d_local, total_padded_mid
+                )
+            )
+            if lora_dtype != torch.float32:
+                w_gate = w_gate.to(lora_dtype).contiguous()
+                w_up = w_up.to(lora_dtype).contiguous()
+                w_down = w_down.to(lora_dtype).contiguous()
+            self.loop_mlp = ShardedLoopMLP(
+                w_gate=w_gate, w_up=w_up, w_down=w_down
+            )
 
         # Exact power-of-two scale pre-folding into B removes a full FP32
         # scaling op on every LoRA site while preserving IEEE-754 bits.
@@ -1969,12 +3229,15 @@ class ShardedLayerLoRA:
             "w3",
             "w2",
             "router_lora",
+            "indexer_weights_proj",
         )
         b_tensors = [
             pair[1]
             for name in site_names
             if (pair := getattr(self, name)) is not None
         ]
+        for pmap in self.site_b_by_pass.values():
+            b_tensors.extend(pmap.values())
         if _can_fold_pow2_scale(b_tensors, self.raw_scale):
             if self.raw_scale != 1.0:
                 for name in site_names:
@@ -1985,11 +3248,17 @@ class ShardedLayerLoRA:
                             name,
                             (pair[0], (pair[1] * self.raw_scale).contiguous()),
                         )
+                for name, pmap in self.site_b_by_pass.items():
+                    self.site_b_by_pass[name] = {
+                        q: (bq * self.raw_scale).contiguous()
+                        for q, bq in pmap.items()
+                    }
             self.scale = 1.0
         else:
             self.scale = self.raw_scale
 
         # Cast to target storage dtype (fp32 default, bf16 when requested).
+        # Keep BoRA sigma in FP32 (tiny [b, b, r] tensor).
         if lora_dtype != torch.float32:
             for name in site_names:
                 pair = getattr(self, name)
@@ -2002,22 +3271,65 @@ class ShardedLayerLoRA:
                             pair[1].to(lora_dtype).contiguous(),
                         ),
                     )
+            for name, pmap in self.site_b_by_pass.items():
+                self.site_b_by_pass[name] = {
+                    q: bq.to(lora_dtype).contiguous() for q, bq in pmap.items()
+                }
 
         # Fuse paired LoRA A matrices that share an input tensor so hot-path
-        # callers read X once without extra VRAM.
+        # callers read X once without extra VRAM (skipped when BoRA is active
+        # on either site so A stays contiguous for block-structured BoRA).
         self.wqa_wkv_a: torch.Tensor | None = None
-        if self.wq_a is not None and self.wkv is not None:
+        if (
+            self.wq_a is not None
+            and self.wkv is not None
+            and not self.has_bora("wq_a")
+            and not self.has_bora("wkv")
+        ):
             r0 = self.wq_a[0].shape[1]
             self.wqa_wkv_a = torch.cat((self.wq_a[0], self.wkv[0]), dim=1).contiguous()
             self.wq_a = (self.wqa_wkv_a[:, :r0], self.wq_a[1])
             self.wkv = (self.wqa_wkv_a[:, r0:], self.wkv[1])
 
         self.w13_a: torch.Tensor | None = None
-        if self.w1 is not None and self.w3 is not None:
+        if (
+            self.w1 is not None
+            and self.w3 is not None
+            and not self.has_bora("w1")
+            and not self.has_bora("w3")
+        ):
             r1 = self.w1[0].shape[1]
             self.w13_a = torch.cat((self.w1[0], self.w3[0]), dim=1).contiguous()
             self.w1 = (self.w13_a[:, :r1], self.w1[1])
             self.w3 = (self.w13_a[:, r1:], self.w3[1])
+
+    def has_bora(self, site: str) -> bool:
+        return site in self.site_bora_spec
+
+    def resolve_site(
+        self, site: str, pass_idx: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, BoRAShardSpec | None] | None:
+        """Return ``(A, B_eff, sigma_eff, bora_spec)`` for ``site`` on ``pass_idx``."""
+        pair = getattr(self, site, None)
+        if pair is None:
+            return None
+        a = pair[0]
+        b_pmap = self.site_b_by_pass.get(site)
+        b = _resolve_by_pass(b_pmap, pass_idx) if b_pmap else None
+        if b is None:
+            b = pair[1]
+        sig_pmap = self.site_sigma_by_pass.get(site)
+        sigma = _resolve_by_pass(sig_pmap, pass_idx) if sig_pmap else None
+        if sigma is None:
+            sigma = self.site_sigma.get(site)
+        spec = self.site_bora_spec.get(site) if sigma is not None else None
+        return a, b, sigma, spec
+
+    def resolve_q_temp_scale(self, pass_idx: int = 0) -> torch.Tensor | None:
+        """Return ``[1, local_heads, 1]`` FP32 ``(1 + q_temp)`` multiplier for ``pass_idx``."""
+        if not self.q_temp_scale_by_pass:
+            return None
+        return _resolve_by_pass(self.q_temp_scale_by_pass, pass_idx)
 
 
 class LoopState:
@@ -2251,11 +3563,41 @@ class LoopState:
                     .contiguous()
                 )
 
-            # v2 zero-cost router_bias pre-summation & optional router_lora
+            # v2 zero-cost mHC stream-mix base/scale pre-summation
+            for raw_attr, base_attr, p1_attr in (
+                ("mhc_attn_base_delta", "hc_attn_base", "_dsv41_hc_attn_base_p1"),
+                ("mhc_attn_scale_delta", "hc_attn_scale", "_dsv41_hc_attn_scale_p1"),
+                ("mhc_ffn_base_delta", "hc_ffn_base", "_dsv41_hc_ffn_base_p1"),
+                ("mhc_ffn_scale_delta", "hc_ffn_scale", "_dsv41_hc_ffn_scale_p1"),
+            ):
+                delta_raw = getattr(raw, raw_attr, None)
+                if delta_raw is not None:
+                    base_param = getattr(layer, base_attr, None)
+                    if base_param is None:
+                        raise ValueError(
+                            f"layer {lid}: {raw_attr} present but layer has no {base_attr}"
+                        )
+                    delta = delta_raw.to(
+                        device=base_param.device, dtype=torch.float32
+                    )
+                    if delta.shape != base_param.shape:
+                        raise ValueError(
+                            f"layer {lid}: {raw_attr} shape {tuple(delta.shape)} "
+                            f"!= {base_attr} shape {tuple(base_param.shape)}"
+                        )
+                    setattr(
+                        layer,
+                        p1_attr,
+                        (base_param.data.to(torch.float32) + delta)
+                        .to(base_param.dtype)
+                        .contiguous(),
+                    )
+
+            # v2 zero-cost router_bias pre-summation (shared + per-pass) & optional router_lora
             gate = getattr(ffn, "gate", None) if ffn is not None else None
             experts = getattr(ffn, "experts", None) if ffn is not None else None
             router = getattr(experts, "router", None) if experts is not None else None
-            if raw.router_bias is not None:
+            if raw.router_bias is not None or raw.router_bias_by_pass:
                 base_bias = None
                 if (
                     router is not None
@@ -2268,24 +3610,49 @@ class LoopState:
                 ):
                     base_bias = gate.e_score_correction_bias.data
                 if base_bias is not None:
-                    rb = raw.router_bias.to(
-                        device=base_bias.device, dtype=torch.float32
-                    )
-                    if rb.shape != base_bias.shape:
-                        raise ValueError(
-                            f"layer {lid}: router_bias shape {tuple(rb.shape)} != "
-                            f"base e_score_correction_bias shape {tuple(base_bias.shape)}"
+                    base_f32 = base_bias.to(torch.float32)
+                    if raw.router_bias is not None:
+                        rb = raw.router_bias.to(
+                            device=base_bias.device, dtype=torch.float32
                         )
-                    bias_p1 = (base_bias.to(torch.float32) + rb).contiguous()
-                    if router is not None:
-                        router._dsv41_bias_p1 = bias_p1
-                    if gate is not None:
-                        gate._dsv41_bias_p1 = bias_p1
+                        if rb.shape != base_bias.shape:
+                            raise ValueError(
+                                f"layer {lid}: router_bias shape {tuple(rb.shape)} != "
+                                f"base e_score_correction_bias shape {tuple(base_bias.shape)}"
+                            )
+                        bias_p1 = (base_f32 + rb).contiguous()
+                        if router is not None:
+                            router._dsv41_bias_p1 = bias_p1
+                        if gate is not None:
+                            gate._dsv41_bias_p1 = bias_p1
+                    if raw.router_bias_by_pass:
+                        bias_by_pass: dict[int, torch.Tensor] = {}
+                        for q, rb_raw in sorted(raw.router_bias_by_pass.items()):
+                            rb_q = rb_raw.to(
+                                device=base_bias.device, dtype=torch.float32
+                            )
+                            if rb_q.shape != base_bias.shape:
+                                raise ValueError(
+                                    f"layer {lid}: p{q}.router_bias shape {tuple(rb_q.shape)} != "
+                                    f"base e_score_correction_bias shape {tuple(base_bias.shape)}"
+                                )
+                            bias_by_pass[q] = (base_f32 + rb_q).contiguous()
+                        if router is not None:
+                            router._dsv41_bias_by_pass = bias_by_pass
+                        if gate is not None:
+                            gate._dsv41_bias_by_pass = bias_by_pass
             if sharded.router_lora is not None:
                 if router is not None:
                     router._dsv41_router_lora = sharded
                 if gate is not None:
                     gate._dsv41_router_lora = sharded
+
+            # v2 zero-cost per-pass LayerScale_p (1 + attn_ls, 1 + ffn_ls)
+            if raw.layerscale_by_pass:
+                layer._dsv41_layerscale_by_pass = {
+                    q: (1.0 + float(a_ls), 1.0 + float(f_ls))
+                    for q, (a_ls, f_ls) in sorted(raw.layerscale_by_pass.items())
+                }
 
         for lid, raw in self.bundle.core_lora.items():
             if model.start_layer <= lid < model.end_layer:
@@ -2299,11 +3666,16 @@ class LoopState:
         msg = (
             f"dsv41_loop: bound weights on tp_rank={tp_rank}/{tp_size} device={device} "
             f"(depth={self.cfg.depth} zero={self.cfg.zero} "
-            f"gate_mode={self.bundle.entry_gate_mode} lora_dtype={self.cfg.lora_dtype} "
+            f"gate_mode={self.bundle.entry_gate_mode} "
+            f"entry_swiglu={self.bundle.entry_swiglu} "
+            f"entry_ortho_inj={self.bundle.entry_ortho_inj} "
+            f"lora_dtype={self.cfg.lora_dtype} "
             f"tilelang={self.cfg.use_tilelang} selective={self.cfg.selective} "
             f"halt_thresh={self.effective_halt_threshold:.3f} "
             f"halt_probe={self.halt_weights is not None} "
             f"cd_omega={self.cfg.cd_omega:.3f} "
+            f"cd_adaptive={self.cfg.cd_adaptive} "
+            f"cd_damp_osc={self.cfg.cd_damp_osc} "
             f"entries={len(self.entries)} core={self._num_core_lora} "
             f"coda={self._num_coda_lora} anchor_only={self.cfg.anchor_only})"
         )
@@ -2343,6 +3715,8 @@ class LoopState:
             h_loop=ew.h_loop,
             norm_s=ew.norm_s,
             norm_a=ew.norm_a,
+            a_up=ew.a_up,
+            ortho_inj=ew.ortho_inj,
             use_tilelang=self.cfg.use_tilelang,
         )
 
@@ -2364,7 +3738,39 @@ class LoopState:
         beta = ew.pre_beta_sig
         return (1.0 - beta) * anchor_pre + beta * s_pre_curr
 
-    def apply_cd(self, s_curr: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+    def compute_cd_omega_vec(
+        self,
+        s_curr: torch.Tensor,
+        s_ref: torch.Tensor,
+        *,
+        s_prev: torch.Tensor | None = None,
+        s_prev2: torch.Tensor | None = None,
+        halt_probs: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Compute per-token adaptive / oscillation-damped ``omega`` vector when enabled."""
+        if self.cfg.cd_omega == 0.0 or not (
+            self.cfg.cd_adaptive or self.cfg.cd_damp_osc
+        ):
+            return None
+        return compute_adaptive_cd_omega(
+            s_curr,
+            s_ref,
+            self.cfg.cd_omega,
+            adaptive=self.cfg.cd_adaptive,
+            vel_scale=self.cfg.cd_vel_scale,
+            halt_probs=halt_probs,
+            damp_osc=self.cfg.cd_damp_osc,
+            s_prev=s_prev,
+            s_prev2=s_prev2,
+        )
+
+    def apply_cd(
+        self,
+        s_curr: torch.Tensor,
+        ref: torch.Tensor,
+        *,
+        omega_vec: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Apply LoopCD-Hidden (PDL TileLang on CUDA or PyTorch)."""
         from spark_ds41.tilelang.loop import loop_cd_fused
 
@@ -2372,6 +3778,7 @@ class LoopState:
             s_curr,
             ref,
             self.cfg.cd_omega,
+            omega_vec=omega_vec,
             use_tilelang=self.cfg.use_tilelang,
         )
 
@@ -2398,6 +3805,8 @@ class LoopState:
         pre_curr: torch.Tensor | None,
         pre_first: torch.Tensor | None,
         run_p1: torch.Tensor,
+        *,
+        omega_vec: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Selectively merge looped tokens (with optional LoopCD) and halted Pass-0 tokens."""
         return selective_loop_merge_cd(
@@ -2408,6 +3817,7 @@ class LoopState:
             pre_first,
             run_p1,
             omega=self.cfg.cd_omega,
+            omega_vec=omega_vec,
             use_tilelang=self.cfg.use_tilelang,
         )
 
@@ -2448,8 +3858,21 @@ class LoopState:
                 has_h_loop = ew.h_loop is not None or ew.h_loop_logits is not None
                 has_norm_s = ew.norm_s is not None
                 has_norm_a = ew.norm_a is not None
+                has_swiglu = ew.a_up is not None
+                ortho_inj = bool(ew.ortho_inj)
                 add(
-                    ("entry", hc, hidden, rank, rlt_mode, has_h_loop, has_norm_s, has_norm_a),
+                    (
+                        "entry",
+                        hc,
+                        hidden,
+                        rank,
+                        rlt_mode,
+                        has_h_loop,
+                        has_norm_s,
+                        has_norm_a,
+                        has_swiglu,
+                        ortho_inj,
+                    ),
                     tl_loop.entry_calls(
                         hc,
                         hidden,
@@ -2458,30 +3881,135 @@ class LoopState:
                         has_h_loop=has_h_loop,
                         has_norm_s=has_norm_s,
                         has_norm_a=has_norm_a,
+                        has_swiglu=has_swiglu,
+                        ortho_inj=ortho_inj,
                     ),
                 )
 
         # LoopCD kernel
+        use_vec_cd = self.cfg.cd_adaptive or self.cfg.cd_damp_osc
         if self.depth >= 2 and self.cfg.cd_omega != 0.0:
-            add(
-                ("loop_cd", self.bundle.hidden_size),
-                tl_loop.loop_cd_call(self.bundle.hidden_size),
-            )
+            if use_vec_cd:
+                add(
+                    ("loop_cd_vec", self.bundle.hc_mult, self.bundle.hidden_size),
+                    tl_loop.loop_cd_vec_call(
+                        self.bundle.hc_mult, self.bundle.hidden_size
+                    ),
+                )
+            else:
+                add(
+                    ("loop_cd", self.bundle.hidden_size),
+                    tl_loop.loop_cd_call(self.bundle.hidden_size),
+                )
 
         # Selective merge + LoopCD kernel (adaptive mode)
         if self.depth >= 2 and self.cfg.selective == "adaptive":
             for has_pre in (True, False):
+                if use_vec_cd and self.cfg.cd_omega != 0.0:
+                    add(
+                        (
+                            "selective_merge_vec",
+                            self.bundle.hc_mult,
+                            self.bundle.hidden_size,
+                            has_pre,
+                        ),
+                        tl_loop.selective_loop_merge_cd_vec_call(
+                            self.bundle.hc_mult,
+                            self.bundle.hidden_size,
+                            has_pre=has_pre,
+                        ),
+                    )
+                else:
+                    add(
+                        (
+                            "selective_merge",
+                            self.bundle.hc_mult,
+                            self.bundle.hidden_size,
+                            has_pre,
+                        ),
+                        tl_loop.selective_loop_merge_cd_call(
+                            self.bundle.hc_mult,
+                            self.bundle.hidden_size,
+                            has_pre=has_pre,
+                        ),
+                    )
+
+        # LoRA / BoRA / LoopSwiGLU kernels across all bound adapted layers on this rank
+        wd = self._lora_torch_dtype
+
+        def _add_site_calls(
+            sh: ShardedLayerLoRA,
+            site: str,
+            *,
+            out_dtype: torch.dtype,
+            has_mask: bool,
+            allow_mxfp8: bool = False,
+            allow_bf16: bool = True,
+        ) -> None:
+            resolved = sh.resolve_site(site, 1)
+            if resolved is None:
+                return
+            a, b, sigma, spec = resolved
+            k, r, n = int(a.shape[0]), int(a.shape[1]), int(b.shape[1])
+            if sigma is not None:
+                if spec is not None and not spec.is_aligned:
+                    return
+                b_out, b_in = int(sigma.shape[0]), int(sigma.shape[1])
+                if allow_bf16:
+                    add(
+                        ("bora", k, n, r, b_out, b_in, wd, out_dtype, has_mask),
+                        tl_loop.bora_add_calls(
+                            k,
+                            n,
+                            r,
+                            b_out,
+                            b_in,
+                            w_dtype=wd,
+                            out_dtype=out_dtype,
+                            has_mask=has_mask,
+                        ),
+                    )
+                if allow_mxfp8 and (k // b_in) % 32 == 0:
+                    add(
+                        ("bora_mxfp8", k, n, r, b_out, b_in, wd, out_dtype, has_mask),
+                        tl_loop.bora_mxfp8_add_calls(
+                            k,
+                            n,
+                            r,
+                            b_out,
+                            b_in,
+                            w_dtype=wd,
+                            out_dtype=out_dtype,
+                            has_mask=has_mask,
+                        ),
+                    )
+                return
+
+            if allow_bf16:
                 add(
-                    ("selective_merge", self.bundle.hc_mult, self.bundle.hidden_size, has_pre),
-                    tl_loop.selective_loop_merge_cd_call(
-                        self.bundle.hc_mult,
-                        self.bundle.hidden_size,
-                        has_pre=has_pre,
+                    ("single", k, n, r, wd, out_dtype, has_mask),
+                    tl_loop.lora_add_calls(
+                        k,
+                        n,
+                        r,
+                        w_dtype=wd,
+                        out_dtype=out_dtype,
+                        has_mask=has_mask,
+                    ),
+                )
+            if allow_mxfp8 and k % 32 == 0:
+                add(
+                    ("mxfp8", k, n, r, wd, out_dtype, has_mask),
+                    tl_loop.lora_mxfp8_add_calls(
+                        k,
+                        n,
+                        r,
+                        w_dtype=wd,
+                        out_dtype=out_dtype,
+                        has_mask=has_mask,
                     ),
                 )
 
-        # LoRA kernels across all bound (or raw) adapted layers on this rank
-        wd = self._lora_torch_dtype
         for lid in range(max(model.start_layer, self.core_start), model.end_layer):
             layer = model.layers[lid]
             attn = getattr(layer, "attn", None)
@@ -2528,83 +4056,23 @@ class LoopState:
                             ),
                         )
                 else:
-                    for pair in (sh.wq_a, sh.wkv):
-                        if pair is not None:
-                            k, r, n = (
-                                int(pair[0].shape[0]),
-                                int(pair[0].shape[1]),
-                                int(pair[1].shape[1]),
-                            )
-                            add(
-                                ("single", k, n, r, wd, torch.bfloat16, has_mask),
-                                tl_loop.lora_add_calls(
-                                    k,
-                                    n,
-                                    r,
-                                    w_dtype=wd,
-                                    out_dtype=torch.bfloat16,
-                                    has_mask=has_mask,
-                                ),
-                            )
-                            if k % 32 == 0:
-                                add(
-                                    ("mxfp8", k, n, r, wd, torch.bfloat16, has_mask),
-                                    tl_loop.lora_mxfp8_add_calls(
-                                        k,
-                                        n,
-                                        r,
-                                        w_dtype=wd,
-                                        out_dtype=torch.bfloat16,
-                                        has_mask=has_mask,
-                                    ),
-                                )
-                if sh.wq_b is not None:
-                    k, r, n = (
-                        int(sh.wq_b[0].shape[0]),
-                        int(sh.wq_b[0].shape[1]),
-                        int(sh.wq_b[1].shape[1]),
+                    _add_site_calls(
+                        sh, "wq_a", out_dtype=torch.bfloat16, has_mask=has_mask, allow_mxfp8=True
                     )
-                    add(
-                        ("single", k, n, r, wd, torch.bfloat16, has_mask),
-                        tl_loop.lora_add_calls(
-                            k,
-                            n,
-                            r,
-                            w_dtype=wd,
-                            out_dtype=torch.bfloat16,
-                            has_mask=has_mask,
-                        ),
+                    _add_site_calls(
+                        sh, "wkv", out_dtype=torch.bfloat16, has_mask=has_mask, allow_mxfp8=True
                     )
+                _add_site_calls(sh, "wq_b", out_dtype=torch.bfloat16, has_mask=has_mask)
                 if sh.wo_b is not None:
-                    k, r, n = (
-                        int(sh.wo_b[0].shape[0]),
-                        int(sh.wo_b[0].shape[1]),
-                        int(sh.wo_b[1].shape[1]),
+                    wo_mxfp8 = sh.wo_a is None
+                    _add_site_calls(
+                        sh,
+                        "wo_b",
+                        out_dtype=torch.bfloat16,
+                        has_mask=has_mask,
+                        allow_mxfp8=wo_mxfp8,
+                        allow_bf16=not wo_mxfp8,
                     )
-                    if sh.wo_a is None and k % 32 == 0:
-                        add(
-                            ("mxfp8", k, n, r, wd, torch.bfloat16, has_mask),
-                            tl_loop.lora_mxfp8_add_calls(
-                                k,
-                                n,
-                                r,
-                                w_dtype=wd,
-                                out_dtype=torch.bfloat16,
-                                has_mask=has_mask,
-                            ),
-                        )
-                    else:
-                        add(
-                            ("single", k, n, r, wd, torch.bfloat16, has_mask),
-                            tl_loop.lora_add_calls(
-                                k,
-                                n,
-                                r,
-                                w_dtype=wd,
-                                out_dtype=torch.bfloat16,
-                                has_mask=has_mask,
-                            ),
-                        )
                 if sh.w13_a is not None and sh.w1 is not None and sh.w3 is not None:
                     k = int(sh.w13_a.shape[0])
                     r0 = int(sh.w1[0].shape[1])
@@ -2625,66 +4093,36 @@ class LoopState:
                         ),
                     )
                 else:
-                    for pair in (sh.w1, sh.w3):
-                        if pair is not None:
-                            k, r, n = (
-                                int(pair[0].shape[0]),
-                                int(pair[0].shape[1]),
-                                int(pair[1].shape[1]),
-                            )
-                            add(
-                                ("single", k, n, r, wd, torch.bfloat16, has_mask),
-                                tl_loop.lora_add_calls(
-                                    k,
-                                    n,
-                                    r,
-                                    w_dtype=wd,
-                                    out_dtype=torch.bfloat16,
-                                    has_mask=has_mask,
-                                ),
-                            )
+                    _add_site_calls(sh, "w1", out_dtype=torch.bfloat16, has_mask=has_mask)
+                    _add_site_calls(sh, "w3", out_dtype=torch.bfloat16, has_mask=has_mask)
                 if sh.w2 is not None:
-                    k, r, n = (
-                        int(sh.w2[0].shape[0]),
-                        int(sh.w2[0].shape[1]),
-                        int(sh.w2[1].shape[1]),
+                    _add_site_calls(
+                        sh,
+                        "w2",
+                        out_dtype=torch.bfloat16,
+                        has_mask=has_mask,
+                        allow_mxfp8=True,
+                        allow_bf16=True,
                     )
-                    if k % 32 == 0:
-                        add(
-                            ("mxfp8", k, n, r, wd, torch.bfloat16, has_mask),
-                            tl_loop.lora_mxfp8_add_calls(
-                                k,
-                                n,
-                                r,
-                                w_dtype=wd,
-                                out_dtype=torch.bfloat16,
-                                has_mask=has_mask,
-                            ),
-                        )
-                    else:
-                        add(
-                            ("single", k, n, r, wd, torch.bfloat16, has_mask),
-                            tl_loop.lora_add_calls(
-                                k,
-                                n,
-                                r,
-                                w_dtype=wd,
-                                out_dtype=torch.bfloat16,
-                                has_mask=has_mask,
-                            ),
-                        )
-                if sh.router_lora is not None:
-                    k = int(sh.router_lora[0].shape[0])
-                    r = int(sh.router_lora[0].shape[1])
-                    n = int(sh.router_lora[1].shape[1])
+                _add_site_calls(
+                    sh, "router_lora", out_dtype=torch.float32, has_mask=has_mask
+                )
+                _add_site_calls(
+                    sh,
+                    "indexer_weights_proj",
+                    out_dtype=torch.bfloat16,
+                    has_mask=has_mask,
+                )
+                if sh.loop_mlp is not None:
+                    d = int(sh.loop_mlp.w_gate.shape[0])
+                    d_mid = int(sh.loop_mlp.w_gate.shape[1])
                     add(
-                        ("single", k, n, r, wd, torch.float32, has_mask),
-                        tl_loop.lora_add_calls(
-                            k,
-                            n,
-                            r,
+                        ("loop_swiglu", d, d_mid, wd, torch.bfloat16, has_mask),
+                        tl_loop.loop_swiglu_add_calls(
+                            d,
+                            d_mid,
                             w_dtype=wd,
-                            out_dtype=torch.float32,
+                            out_dtype=torch.bfloat16,
                             has_mask=has_mask,
                         ),
                     )
@@ -2704,14 +4142,18 @@ def loop_state() -> LoopState | None:
     bundle = load_loop_bundle(cfg.loop_dir, zero=cfg.zero)
     logger.info(
         "dsv41_loop configured: dir=%s depth=%d zero=%s cd_omega=%.3f cd_ref=%s "
+        "cd_adaptive=%s cd_damp_osc=%s cd_vel_scale=%.3f "
         "anchor_only=%s tilelang=%s lora_dtype=%s selective=%s halt_threshold=%s "
-        "core=[%d,%d) trained_passes=%d gate_mode=%s scale=%.3f control=%s "
-        "halt_probe=%s",
+        "core=[%d,%d) trained_passes=%d gate_mode=%s entry_swiglu=%s entry_ortho_inj=%s "
+        "scale=%.3f control=%s halt_probe=%s",
         cfg.loop_dir,
         cfg.depth,
         cfg.zero,
         cfg.cd_omega,
         cfg.cd_ref,
+        cfg.cd_adaptive,
+        cfg.cd_damp_osc,
+        cfg.cd_vel_scale,
         cfg.anchor_only,
         cfg.use_tilelang,
         cfg.lora_dtype,
@@ -2721,6 +4163,8 @@ def loop_state() -> LoopState | None:
         bundle.core_end,
         bundle.passes,
         bundle.entry_gate_mode,
+        bundle.entry_swiglu,
+        bundle.entry_ortho_inj,
         bundle.lora_scale,
         bundle.control,
         bundle.halt_weights is not None,
@@ -2769,19 +4213,30 @@ __all__ = [
     "SUPPORTED_EXPORT_FORMATS",
     "SUPPORTED_LORA_DTYPES",
     "SUPPORTED_SELECTIVE_MODES",
+    "BoRAShardSpec",
     "HaltProbeWeights",
     "LayerLoRA",
     "LoopAdapterBundle",
     "LoopFFNContext",
+    "LoopMLPWeights",
     "LoopRuntimeConfig",
     "LoopState",
     "ShardedLayerLoRA",
+    "ShardedLoopMLP",
     "WorkspaceEntryWeights",
+    "apply_bora_add",
+    "apply_bora_mxfp8_add",
+    "apply_indexer_weights_proj_lora",
+    "apply_loop_swiglu_add",
     "apply_lora_add",
     "apply_lora_mxfp8_add",
     "apply_paired_lora_add",
     "apply_paired_lora_mxfp8_add",
+    "apply_site_lora_add",
+    "apply_site_lora_mxfp8_add",
+    "compute_adaptive_cd_omega",
     "compute_halt_mask",
+    "compute_halt_probs",
     "current_loop_ffn_context",
     "entry_apply",
     "grouped_wo_a_lora_delta",
@@ -2795,7 +4250,9 @@ __all__ = [
     "pad_and_slice_column",
     "pad_and_slice_row",
     "paired_lora_deltas",
+    "resolve_layerscale",
     "resolve_lora_dtype",
+    "resolve_router_bias",
     "selective_loop_merge_cd",
     "set_layer_loop_state",
     "should_mhc_pre_skip_bf16",

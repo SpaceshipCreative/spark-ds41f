@@ -40,10 +40,11 @@ from spark_ds41.model import kernels, l2_prefetch, sp_prefill
 from spark_ds41.model.ced import ced_decoder_start
 from spark_ds41.model.compressor import DeepseekCompressor
 from spark_ds41.model.loop import (
-    apply_lora_add,
-    apply_lora_mxfp8_add,
+    apply_indexer_weights_proj_lora,
     apply_paired_lora_add,
     apply_paired_lora_mxfp8_add,
+    apply_site_lora_add,
+    apply_site_lora_mxfp8_add,
     mask_slot_mapping,
 )
 from spark_ds41.model.quant_config import Block32FP8LinearMethod
@@ -1332,6 +1333,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         swa: DeepseekV41Metadata,
         original_swa: DeepseekV41Metadata,
         q_cast,
+        *,
+        pass_idx: int = 0,
+        lora_active: bool | None = None,
+        lora_scale_mult: float = 1.0,
+        token_mask: torch.Tensor | None = None,
     ):
         stream = aux_stream()
         assert stream is not None and self.indexer is not None
@@ -1344,6 +1350,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             qr,
             hidden_states,
             index_weights,
+            token_mask,
             getattr(q_cast, "values", None),
             getattr(q_cast, "scales", None),
         ):
@@ -1376,6 +1383,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     last,
                     swa,
                     q_cast,
+                    pass_idx=pass_idx,
+                    lora_active=lora_active,
+                    lora_scale_mult=lora_scale_mult,
+                    token_mask=token_mask,
                 )
             for tensor in query:
                 tensor.record_stream(main_stream)
@@ -1417,7 +1428,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             weights = (
                 index_weights[:rows]
                 if index_weights is not None
-                else self.indexer.weights_proj(hidden_states)[:rows]
+                else self._indexer_weights_proj(
+                    hidden_states,
+                    pass_idx=pass_idx,
+                    lora_active=lora_active,
+                    lora_scale_mult=lora_scale_mult,
+                    token_mask=token_mask,
+                )[:rows]
             )
         weights.record_stream(main_stream)
         split = self._decode_index_split(swa, None, rows, metadata)
@@ -1541,7 +1558,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 if overlap_index and comp_locals:
                     comp_gathered, wait_comp = sp_rows.gather_many_async(*comp_locals)
             if not overlap_index and self.indexer is not None:
-                index_weights = self.indexer.weights_proj(hidden_states)
+                index_weights = self._indexer_weights_proj(
+                    hidden_states, lora_active=False
+                )
                 if _INDEX_SPLIT_CHECK or swa.is_decode:
                     index_weights = sp_rows.gather(index_weights)
                 else:
@@ -1564,7 +1583,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 (q_cast, swa_records), wait_front = sp_rows.gather_mxfp8_async(
                     local_q_cast, local_records
                 )
-                index_weights = self.indexer.weights_proj(hidden_states)[:real]
+                index_weights = self._indexer_weights_proj(
+                    hidden_states, lora_active=False
+                )[:real]
                 if real > 0:
                     local_pos = positions[sp_rows.start : sp_rows.start + real]
                     pre_index_query = self._index_query(
@@ -1611,7 +1632,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 finish_front,
             )
         if self.indexer is not None:
-            index_weights = self.indexer.weights_proj(hidden_states)
+            index_weights = self._indexer_weights_proj(
+                hidden_states, lora_active=False
+            )
             if _INDEX_SPLIT_CHECK or (swa is not None and swa.is_decode):
                 index_weights = sp_rows.gather(index_weights)
             else:
@@ -1694,6 +1717,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         self,
         hidden_states: torch.Tensor,
         *,
+        pass_idx: int = 0,
         lora_active: bool | None = None,
         lora_scale_mult: float = 1.0,
         token_mask: torch.Tensor | None = None,
@@ -1715,20 +1739,25 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         if lora is not None and (lora.wq_a is not None or lora.wkv is not None):
             eff_scale = lora.scale * float(lora_scale_mult)
             wqa_wkv_a = getattr(lora, "wqa_wkv_a", None)
+            use_paired = (
+                wqa_wkv_a is not None
+                and lora.wq_a is not None
+                and lora.wkv is not None
+                and not lora.has_bora("wq_a")
+                and not lora.has_bora("wkv")
+            )
             if x_q is not None:
                 rows = hidden_states.shape[0]
-                if (
-                    wqa_wkv_a is not None
-                    and lora.wq_a is not None
-                    and lora.wkv is not None
-                ):
+                if use_paired:
+                    b0 = lora.resolve_site("wq_a", pass_idx)[1]
+                    b1 = lora.resolve_site("wkv", pass_idx)[1]
                     apply_paired_lora_mxfp8_add(
                         x_q.values,
                         x_q.scales,
                         wqa_wkv_a,
                         lora.wq_a[0].shape[1],
-                        lora.wq_a[1],
-                        lora.wkv[1],
+                        b0,
+                        b1,
                         qr_kv,
                         n0=self.q_lora_rank,
                         scale0=eff_scale,
@@ -1739,40 +1768,38 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     )
                 else:
                     if lora.wq_a is not None:
-                        apply_lora_mxfp8_add(
+                        apply_site_lora_mxfp8_add(
                             x_q.values,
                             x_q.scales,
-                            lora.wq_a[0],
-                            lora.wq_a[1],
+                            lora,
+                            "wq_a",
                             qr_kv[..., : self.q_lora_rank],
+                            pass_idx=pass_idx,
                             scale=eff_scale,
                             rows=rows,
-                            use_tilelang=True,
                             token_mask=token_mask,
                         )
                     if lora.wkv is not None:
-                        apply_lora_mxfp8_add(
+                        apply_site_lora_mxfp8_add(
                             x_q.values,
                             x_q.scales,
-                            lora.wkv[0],
-                            lora.wkv[1],
+                            lora,
+                            "wkv",
                             qr_kv[..., self.q_lora_rank :],
+                            pass_idx=pass_idx,
                             scale=eff_scale,
                             rows=rows,
-                            use_tilelang=True,
                             token_mask=token_mask,
                         )
-            elif (
-                wqa_wkv_a is not None
-                and lora.wq_a is not None
-                and lora.wkv is not None
-            ):
+            elif use_paired:
+                b0 = lora.resolve_site("wq_a", pass_idx)[1]
+                b1 = lora.resolve_site("wkv", pass_idx)[1]
                 apply_paired_lora_add(
                     hidden_states,
                     wqa_wkv_a,
                     lora.wq_a[0].shape[1],
-                    lora.wq_a[1],
-                    lora.wkv[1],
+                    b0,
+                    b1,
                     qr_kv,
                     n0=self.q_lora_rank,
                     scale0=eff_scale,
@@ -1782,23 +1809,23 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 )
             else:
                 if lora.wq_a is not None:
-                    apply_lora_add(
+                    apply_site_lora_add(
                         hidden_states,
-                        lora.wq_a[0],
-                        lora.wq_a[1],
+                        lora,
+                        "wq_a",
                         qr_kv[..., : self.q_lora_rank],
+                        pass_idx=pass_idx,
                         scale=eff_scale,
-                        use_tilelang=use_tl,
                         token_mask=token_mask,
                     )
                 if lora.wkv is not None:
-                    apply_lora_add(
+                    apply_site_lora_add(
                         hidden_states,
-                        lora.wkv[0],
-                        lora.wkv[1],
+                        lora,
+                        "wkv",
                         qr_kv[..., self.q_lora_rank :],
+                        pass_idx=pass_idx,
                         scale=eff_scale,
-                        use_tilelang=use_tl,
                         token_mask=token_mask,
                     )
         return qr_kv
@@ -1808,6 +1835,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         qr: torch.Tensor,
         rows: int,
         *,
+        pass_idx: int = 0,
         lora_active: bool | None = None,
         lora_scale_mult: float = 1.0,
         token_mask: torch.Tensor | None = None,
@@ -1817,17 +1845,59 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         lora = self._dsv41_lora if active else None
         if lora is not None and lora.wq_b is not None:
             eff_scale = lora.scale * float(lora_scale_mult)
-            use_tl = getattr(lora, "use_tilelang", True)
-            apply_lora_add(
+            apply_site_lora_add(
                 qr,
-                lora.wq_b[0],
-                lora.wq_b[1],
+                lora,
+                "wq_b",
                 q,
+                pass_idx=pass_idx,
                 scale=eff_scale,
-                use_tilelang=use_tl,
                 token_mask=token_mask,
             )
-        return q.view(rows, self.n_local_heads, 512)
+        q = q.view(rows, self.n_local_heads, 512)
+        if lora is not None:
+            q_scale = lora.resolve_q_temp_scale(pass_idx)
+            if q_scale is not None:
+                q_scaled = (q.to(torch.float32) * q_scale).to(q.dtype)
+                if token_mask is not None:
+                    m = token_mask[:rows].to(device=q.device, dtype=torch.bool).view(
+                        rows, 1, 1
+                    )
+                    q = torch.where(m, q_scaled, q)
+                else:
+                    q = q_scaled
+        return q
+
+    def _indexer_weights_proj(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        pass_idx: int = 0,
+        lora_active: bool | None = None,
+        lora_scale_mult: float = 1.0,
+        token_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out = self.indexer.weights_proj(hidden_states)
+        active = self._dsv41_lora_active if lora_active is None else lora_active
+        lora = self._dsv41_lora if active else None
+        if lora is not None and lora.indexer_weights_proj is not None:
+            proj_scale = float(
+                getattr(
+                    getattr(self.indexer.weights_proj, "quant_method", None),
+                    "scale",
+                    1.0,
+                )
+            )
+            apply_indexer_weights_proj_lora(
+                hidden_states,
+                out,
+                lora,
+                proj_scale=proj_scale,
+                lora_scale_mult=lora_scale_mult,
+                pass_idx=pass_idx,
+                token_mask=token_mask,
+            )
+        return out
 
     def _forward(
         self,
@@ -1887,6 +1957,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 # MXFP8 q cast and SWA records are gathered.
                 qr_kv = self._fused_wqa_wkv_proj(
                     hidden_states,
+                    pass_idx=pass_idx,
                     lora_active=lora_active,
                     lora_scale_mult=lora_scale_mult,
                 )
@@ -1908,7 +1979,15 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 # sharded projection across TP, and release the hidden state.
                 local_q = kernels.try_provided_mxfp8(hidden_states)
                 extra = (
-                    (self.indexer.weights_proj(hidden_states),)
+                    (
+                        self._indexer_weights_proj(
+                            hidden_states,
+                            pass_idx=pass_idx,
+                            lora_active=lora_active,
+                            lora_scale_mult=lora_scale_mult,
+                            token_mask=token_mask,
+                        ),
+                    )
                     if self.indexer is not None
                     else ()
                 )
@@ -1928,6 +2007,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 with kernels.mxfp8_inputs(gathered):
                     qr_kv = self._fused_wqa_wkv_proj(
                         hidden_states,
+                        pass_idx=pass_idx,
                         lora_active=lora_active,
                         lora_scale_mult=lora_scale_mult,
                     )
@@ -1947,6 +2027,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             with kernels.mxfp8_inputs(gathered):
                 qr_kv = self._fused_wqa_wkv_proj(
                     hidden_states,
+                    pass_idx=pass_idx,
                     lora_active=lora_active,
                     lora_scale_mult=lora_scale_mult,
                     token_mask=token_mask,
@@ -2022,6 +2103,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 q = self._wq_b_proj(
                     qr,
                     rows,
+                    pass_idx=pass_idx,
                     lora_active=lora_active,
                     lora_scale_mult=lora_scale_mult,
                     token_mask=token_mask,
@@ -2063,6 +2145,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     swa,
                     original_swa,
                     q_cast,
+                    pass_idx=pass_idx,
+                    lora_active=lora_active,
+                    lora_scale_mult=lora_scale_mult,
+                    token_mask=token_mask,
                 )
                 del q_cast, qr, hidden_states, index_weights
                 output = torch.empty_like(q)
@@ -2073,6 +2159,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     output,
                     index_query=index_query,
                     swa_cache_layer=swa_cache_layer,
+                    pass_idx=pass_idx,
                     lora_active=lora_active,
                     lora_scale_mult=lora_scale_mult,
                     token_mask=token_mask,
@@ -2112,6 +2199,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                             last,
                             swa,
                             q_cast,
+                            pass_idx=pass_idx,
+                            lora_active=lora_active,
+                            lora_scale_mult=lora_scale_mult,
+                            token_mask=token_mask,
                         )
                         reference = None
                         if split is not None and _INDEX_SPLIT_CHECK:
@@ -2124,6 +2215,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                                 rows,
                                 swa,
                                 q_cast,
+                                pass_idx=pass_idx,
+                                lora_active=lora_active,
+                                lora_scale_mult=lora_scale_mult,
+                                token_mask=token_mask,
                             )
                     if not defer_q:
                         del q_cast
@@ -2146,6 +2241,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                         deferred_q=deferred_q,
                         finish_front=finish_front,
                         swa_cache_layer=swa_cache_layer,
+                        pass_idx=pass_idx,
                         lora_active=lora_active,
                         lora_scale_mult=lora_scale_mult,
                         token_mask=token_mask,
@@ -2160,6 +2256,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                         output,
                         index_query=index_query,
                         swa_cache_layer=swa_cache_layer,
+                        pass_idx=pass_idx,
                         lora_active=lora_active,
                         lora_scale_mult=lora_scale_mult,
                         token_mask=token_mask,
@@ -2168,6 +2265,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         return self._o_proj(
             output,
             sp_rows=sp_rows,
+            pass_idx=pass_idx,
             lora_active=lora_active,
             lora_scale_mult=lora_scale_mult,
             token_mask=token_mask,
@@ -2194,6 +2292,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         last,
         swa,
         q_cast=None,
+        *,
+        pass_idx: int = 0,
+        lora_active: bool | None = None,
+        lora_scale_mult: float = 1.0,
+        token_mask: torch.Tensor | None = None,
     ):
         """MXFP4 index queries and scaled head weights for rows [first, last)."""
         rows = last - first
@@ -2251,7 +2354,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 else index_weights[first:last]
             )
             if index_weights is not None
-            else self.indexer.weights_proj(hidden_states)[first:last]
+            else self._indexer_weights_proj(
+                hidden_states,
+                pass_idx=pass_idx,
+                lora_active=lora_active,
+                lora_scale_mult=lora_scale_mult,
+                token_mask=token_mask,
+            )[first:last]
         )
         return iq_data, iq_scale, weights  # the projection applied the scale
 
@@ -2379,6 +2488,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         deferred_q=None,
         finish_front=None,
         swa_cache_layer=None,
+        pass_idx: int = 0,
         lora_active=None,
         lora_scale_mult: float = 1.0,
         token_mask: torch.Tensor | None = None,
@@ -2648,6 +2758,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     q = self._wq_b_proj(
                         qr,
                         rows,
+                        pass_idx=pass_idx,
                         lora_active=lora_active,
                         lora_scale_mult=lora_scale_mult,
                         token_mask=token_mask,
@@ -2681,6 +2792,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 q = self._wq_b_proj(
                     qr,
                     rows,
+                    pass_idx=pass_idx,
                     lora_active=lora_active,
                     lora_scale_mult=lora_scale_mult,
                     token_mask=token_mask,
@@ -3133,6 +3245,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         o,
         sp_rows=None,
         *,
+        pass_idx: int = 0,
         lora_active: bool | None = None,
         lora_scale_mult: float = 1.0,
         token_mask: torch.Tensor | None = None,
@@ -3166,6 +3279,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     self._wo_projection_weights(
                         o[start:stop],
                         out,
+                        pass_idx=pass_idx,
                         lora_active=active,
                         lora_scale_mult=lora_scale_mult,
                         token_mask=tm,
@@ -3186,6 +3300,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             self._wo_projection_weights(
                 o,
                 local,
+                pass_idx=pass_idx,
                 lora_active=active,
                 lora_scale_mult=lora_scale_mult,
                 token_mask=token_mask,

@@ -69,9 +69,11 @@ from spark_ds41.model.engram import Engram, EngramLayout, NgramHashState
 from spark_ds41.engram_rows import host_hash
 from spark_ds41.model.glp import glp_steering
 from spark_ds41.model.loop import (
+    compute_halt_probs,
     current_loop_ffn_context,
     loop_pass_skip_context,
     loop_state,
+    resolve_layerscale,
     should_mhc_pre_skip_bf16,
 )
 
@@ -510,12 +512,23 @@ class DeepseekV4DecoderLayer(nn.Module):
             if lora_active and getattr(self, "_dsv41_attn_norm_p1", None) is not None
             else self.attn_norm.weight
         )
+        hc_attn_scale = (
+            self._dsv41_hc_attn_scale_p1
+            if lora_active
+            and getattr(self, "_dsv41_hc_attn_scale_p1", None) is not None
+            else self.hc_attn_scale
+        )
+        hc_attn_base = (
+            self._dsv41_hc_attn_base_p1
+            if lora_active and getattr(self, "_dsv41_hc_attn_base_p1", None) is not None
+            else self.hc_attn_base
+        )
         # x_q: x's MXFP8 cast for the sublayer's projections.
         residual, post_mix, res_mix, x, attn_pre, x_q = self.mhc.pre(
             residual,
             fn,
-            self.hc_attn_scale,
-            self.hc_attn_base,
+            hc_attn_scale,
+            hc_attn_base,
             attn_norm_weight,
             pre_mix,
             previous_output=previous_output,
@@ -592,6 +605,18 @@ class DeepseekV4DecoderLayer(nn.Module):
             if sp_rows.unreduced:
                 x = sp_prefill.unreduced_parts(x)
         del x_q
+        attn_ls, ffn_ls = resolve_layerscale(
+            self, lora_active=lora_active, pass_idx=pass_idx
+        )
+        if attn_ls != 1.0:
+            x_scaled = (x.to(torch.float32) * attn_ls).to(x.dtype)
+            if token_mask is not None:
+                m = token_mask[: x.shape[0]].to(device=x.device, dtype=torch.bool)
+                while m.ndim < x.ndim:
+                    m = m.unsqueeze(-1)
+                x = torch.where(m, x_scaled, x)
+            else:
+                x = x_scaled
         if glp is not None:
             glp.steer_attn(layer_idx, x, steer_rows)
         ffn_norm_weight = (
@@ -599,27 +624,40 @@ class DeepseekV4DecoderLayer(nn.Module):
             if lora_active and getattr(self, "_dsv41_ffn_norm_p1", None) is not None
             else self.ffn_norm.weight
         )
+        hc_ffn_scale = (
+            self._dsv41_hc_ffn_scale_p1
+            if lora_active
+            and getattr(self, "_dsv41_hc_ffn_scale_p1", None) is not None
+            else self.hc_ffn_scale
+        )
+        hc_ffn_base = (
+            self._dsv41_hc_ffn_base_p1
+            if lora_active and getattr(self, "_dsv41_hc_ffn_base_p1", None) is not None
+            else self.hc_ffn_base
+        )
         residual, post_mix, res_mix, x, ffn_pre, x_q = self.mhc.post_pre(
             x,
             residual,
             post_mix,
             res_mix,
             self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
+            hc_ffn_scale,
+            hc_ffn_base,
             ffn_norm_weight,
             attn_pre,
         )
         del attn_pre
         ffn_loop_kwargs: dict[str, typing.Any] = (
             {
+                "pass_idx": pass_idx,
                 "lora_active": lora_active,
                 "lora_scale_mult": lora_scale_mult,
                 "is_final_pass": is_final_pass,
                 "token_mask": token_mask,
             }
             if (
-                lora_active
+                pass_idx != 0
+                or lora_active
                 or not is_final_pass
                 or lora_scale_mult != 1.0
                 or token_mask is not None
@@ -648,6 +686,15 @@ class DeepseekV4DecoderLayer(nn.Module):
             del rows
             if sp_rows.unreduced:
                 x = sp_prefill.unreduced_parts(x)
+        if ffn_ls != 1.0:
+            x_scaled = (x.to(torch.float32) * ffn_ls).to(x.dtype)
+            if token_mask is not None:
+                m = token_mask[: x.shape[0]].to(device=x.device, dtype=torch.bool)
+                while m.ndim < x.ndim:
+                    m = m.unsqueeze(-1)
+                x = torch.where(m, x_scaled, x)
+            else:
+                x = x_scaled
         return x, residual, post_mix, res_mix, ffn_pre
 
 
@@ -1655,11 +1702,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
                 s_first: torch.Tensor | None = None
                 s_pre_first: torch.Tensor | None = None
+                s_prev2: torch.Tensor | None = None
                 s_prev: torch.Tensor | None = None
                 s_curr: torch.Tensor | None = None
                 s_pre_curr: torch.Tensor | None = None
                 run_p1: torch.Tensor | None = None
                 pass1_skip: torch.Tensor | None = None
+                p_halt: torch.Tensor | None = None
                 ran_multi_pass = False
 
                 for p in range(loop.depth):
@@ -1729,8 +1778,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     if p == 0:
                         s_first = s_next
                         s_pre_first = pre_mix
+                        if loop.cfg.cd_adaptive and loop.halt_weights is not None:
+                            p_halt = 1.0 - compute_halt_probs(
+                                s_first, loop.halt_weights
+                            )
                     else:
                         ran_multi_pass = True
+                    s_prev2 = s_prev
                     s_prev = s_curr
                     s_curr = s_next
                     s_pre_curr = pre_mix
@@ -1760,6 +1814,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         assert s_first is not None
                         ref = s_prev if loop.cfg.cd_ref == "prev" else s_first
                         assert ref is not None
+                        omega_vec = loop.compute_cd_omega_vec(
+                            s_curr,
+                            ref,
+                            s_prev=s_prev,
+                            s_prev2=s_prev2,
+                            halt_probs=p_halt,
+                        )
                         coda_in, coda_pre = loop.selective_merge_cd(
                             s_curr,
                             s_first,
@@ -1767,13 +1828,21 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             s_pre_curr,
                             s_pre_first,
                             run_p1,
+                            omega_vec=omega_vec,
                         )
                         if not loop.bundle.control:
                             coda_token_mask = run_p1
                     elif loop.depth >= 2 and loop.cfg.cd_omega != 0.0:
                         ref = s_prev if loop.cfg.cd_ref == "prev" else s_first
                         assert ref is not None
-                        coda_in = loop.apply_cd(s_curr, ref)
+                        omega_vec = loop.compute_cd_omega_vec(
+                            s_curr,
+                            ref,
+                            s_prev=s_prev,
+                            s_prev2=s_prev2,
+                            halt_probs=p_halt,
+                        )
+                        coda_in = loop.apply_cd(s_curr, ref, omega_vec=omega_vec)
 
                 hidden_states = coda_in
                 pre_mix = coda_pre

@@ -40,8 +40,8 @@ from vllm.v1.worker.workspace import current_preallocated_workspace
 
 from spark_ds41.model import l2_prefetch
 from spark_ds41.model.loop import (
-    apply_lora_add,
-    apply_lora_mxfp8_add,
+    apply_site_lora_add,
+    apply_site_lora_mxfp8_add,
     grouped_wo_a_lora_delta,
 )
 from . import prepare
@@ -590,6 +590,7 @@ class TileLangWOProjection:
         o: torch.Tensor,
         out: torch.Tensor,
         *,
+        pass_idx: int = 0,
         lora_active: bool | None = None,
         lora_scale_mult: float = 1.0,
         token_mask: torch.Tensor | None = None,
@@ -636,20 +637,20 @@ class TileLangWOProjection:
             z_cast = cast_mxfp8(z)
             _block32_gemm(self.b, z_cast.values, z_cast.scales, out, rows)
             if lora.wo_b is not None:
-                apply_lora_add(
+                apply_site_lora_add(
                     z,
-                    lora.wo_b[0],
-                    lora.wo_b[1],
+                    lora,
+                    "wo_b",
                     out[:rows],
+                    pass_idx=pass_idx,
                     scale=eff_scale,
-                    use_tilelang=use_tl,
                     token_mask=token_mask,
                 )
             return out
         # One borrow for everything live at once: WO-A's partials, then WO-B's MXFP8
         # input in whole decode tiles. When wo_a is absent and wo_b is present, this
         # keeps fused fp8w_bf16_gemm_cast / splitk_reduce_cast and reads (xq, sf)
-        # directly in lora_mxfp8_add!
+        # directly in lora_mxfp8_add / bora_mxfp8_add!
         views = _scratch(
             (
                 *partial_specs,
@@ -663,15 +664,15 @@ class TileLangWOProjection:
         _block32_gemm(self.b, xq, sf, out, rows)
         if lora is not None and lora.wo_b is not None:
             eff_scale = lora.scale * float(lora_scale_mult)
-            apply_lora_mxfp8_add(
+            apply_site_lora_mxfp8_add(
                 xq,
                 sf,
-                lora.wo_b[0],
-                lora.wo_b[1],
+                lora,
+                "wo_b",
                 out[:rows],
+                pass_idx=pass_idx,
                 scale=eff_scale,
                 rows=rows,
-                use_tilelang=use_tl,
                 token_mask=token_mask,
             )
         return out
