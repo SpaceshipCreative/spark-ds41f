@@ -2,6 +2,16 @@
 
 **DeepSeek V4.1 Flash on DGX Sparks. No switch required.\***
 
+> **Fork note (`dsv41-loop` branch):** This fork builds on Christopher Owen's
+> [christopherowen/spark-ds41f](https://github.com/christopherowen/spark-ds41f)
+> (`candidate-78`) to add native recurrent-depth stem looping, `LoopCD-Hidden`,
+> and the bundled `R5-A@300` loop adapter created by **Jason Titus**
+> ([jasontitus/dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval),
+> release [`v0.2.0-r5a300`](https://github.com/jasontitus/dsv41-loop-eval/releases/tag/v0.2.0-r5a300),
+> trained with [jasontitus/mlx-stq-trainer](https://github.com/jasontitus/mlx-stq-trainer)).
+> See [experiments/2026-12-01-dsv41-loop/README.md](experiments/2026-12-01-dsv41-loop/README.md)
+> for setup, profiles, and evaluation commands.
+
 A reproducible deployment of DeepSeek-V4.1-Flash-1017 across one to eight DGX Sparks:
 the Docker/vLLM build, the tuning, and every benchmark behind it. The site,
 [switchle.ss](https://switchle.ss), is rendered from this repository's manifests.
@@ -742,6 +752,12 @@ the full diagram, lock keys, and contribution flow):
   [dgx-spark-memory-saver](https://github.com/christopherowen/dgx-spark-memory-saver)
   (64 KiB DKMS module), and [Sonar](https://github.com/christopherowen/Sonar)
   (`config/sonar.json`).
+- **Recurrent-depth stem loop (`dsv41-loop` branch)**: `R5-A@300` stem loop
+  adapter, `WorkspaceEntry`, `LoopCD-Hidden`, and LiveCodeBench evaluation
+  harness by **Jason Titus**
+  ([jasontitus/dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval),
+  [`v0.2.0-r5a300`](https://github.com/jasontitus/dsv41-loop-eval/releases/tag/v0.2.0-r5a300),
+  [jasontitus/mlx-stq-trainer](https://github.com/jasontitus/mlx-stq-trainer)).
 
 Repositories that are useful for ideas but are not build inputs are kept separately in
 [docs/inspiration.md](docs/inspiration.md).

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Run LiveCodeBench v6 splits against a running spark-ds41f OpenAI endpoint.
+# Uses the evaluation harness and split definitions from Jason Titus's
+# dsv41-loop-eval kit (https://github.com/jasontitus/dsv41-loop-eval).
 #
 # Usage:
 #   ./experiments/2026-12-01-dsv41-loop/run_lcb_eval.sh \

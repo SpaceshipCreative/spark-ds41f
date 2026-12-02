@@ -133,3 +133,17 @@ at `/opt/spark-ds41f/candidate/spark_ds41` ahead of `site-packages` while keepin
   --arm r5a-t2-cd \
   --split all33
 ```
+
+## Credits & Provenance
+
+- **Recurrent-depth loop adapter (`R5-A@300`), `WorkspaceEntry`, `LoopCD-Hidden`
+  reference implementation, and LiveCodeBench evaluation kit:** **Jason Titus**
+  — [jasontitus/dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval)
+  (release [`v0.2.0-r5a300`](https://github.com/jasontitus/dsv41-loop-eval/releases/tag/v0.2.0-r5a300))
+  and [jasontitus/mlx-stq-trainer](https://github.com/jasontitus/mlx-stq-trainer).
+- **Upstream deployment & DGX Spark runtime:** Christopher Owen —
+  [christopherowen/spark-ds41f](https://github.com/christopherowen/spark-ds41f)
+  (`candidate-78`).
+- **Additional upstream lineage noted in `dsv41-loop-eval`:**
+  `UnstableLlama/exl3-qlora`, `turboderp-org/exllamav3`, `beamivalice/sushi`
+  (PR `#280`), and LoopCD (`arXiv:2610.02185`).

@@ -2,6 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Recurrent-depth stem loop, WorkspaceEntry, per-pass SWA, and LoopCD-Hidden.
 
+Based on the DeepSeek-V4.1 recurrent-depth stem loop, WorkspaceEntry, and
+LoopCD-Hidden reference design and adapter format by Jason Titus
+(https://github.com/jasontitus/dsv41-loop-eval,
+https://github.com/jasontitus/mlx-stq-trainer).
+
 Implements recurrent-depth execution of DeepSeek-V4.1's core decoder block
 ``[core_start, core_end)`` (default ``L24-35``) followed by an adapted coda
 ``[core_end, num_hidden_layers)`` (default ``L36-39``), matching ``exl3_mlx.loop``
