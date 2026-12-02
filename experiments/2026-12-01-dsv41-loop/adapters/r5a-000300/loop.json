@@ -1,0 +1,79 @@
+{
+  "format": "sushi-dsv41-loop-v1",
+  "core": [
+    24,
+    36
+  ],
+  "coda": [
+    36,
+    37,
+    38,
+    39
+  ],
+  "passes": 3,
+  "entry_rank": 128,
+  "hidden": 5120,
+  "hc_mult": 4,
+  "lora_rank": 16,
+  "lora_scale": 2.0,
+  "lora_round": "trainer",
+  "control": false,
+  "zero_gates": {
+    "p1": false,
+    "p2": false
+  },
+  "entry_sha256": "70ff56c95a45de6434b079bccc87eb3eee0c307b599d73e5568a344af8b8a4fe",
+  "adapters": {
+    "core": {
+      "layers": [
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35
+      ],
+      "adapter_sha256": "5118b7375c766ea66c1459e105b52d486d4a52c4a925fbeded68e8373ebd2c45",
+      "targets": [
+        "shexp_w1",
+        "shexp_w2",
+        "shexp_w3",
+        "wkv",
+        "wo_a",
+        "wo_b",
+        "wq_a",
+        "wq_b"
+      ]
+    },
+    "coda": {
+      "layers": [
+        36,
+        37,
+        38,
+        39
+      ],
+      "adapter_sha256": "7515059ce1c5923f16a37031cbb6488cbe87f327d5e52e0aa511cdb697db539c",
+      "targets": [
+        "shexp_w1",
+        "shexp_w2",
+        "shexp_w3",
+        "wkv",
+        "wo_a",
+        "wo_b",
+        "wq_a",
+        "wq_b"
+      ]
+    }
+  },
+  "entry": "per hc stream: x = a + tanh(gs) * (rms_match(rms_norm(s), a) - a) + gm * (concat[rms_norm(s), rms_norm(a)] @ A @ B); pre_lag of every pass = the anchor's",
+  "source": {
+    "run": "r5a_mxfp4",
+    "step": 300
+  }
+}

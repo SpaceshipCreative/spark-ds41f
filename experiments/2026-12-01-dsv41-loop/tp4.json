@@ -7,6 +7,18 @@
   "set": {
     "container": {
       "image": "spark-ds41f:candidate-78-loop",
+      "mounts": [
+        [
+          "{checkout}/cache",
+          "/cache",
+          "rw"
+        ],
+        [
+          "{checkout}/experiments/2026-12-01-dsv41-loop/adapters",
+          "/opt/spark-ds41f/loop-adapters",
+          "ro"
+        ]
+      ],
       "expected_labels": {
         "local.spark-ds41f.vllm.tree": "865cccfa593752757a55e37737db8b28a9e0abef",
         "local.spark-ds41f.nccl.tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217",

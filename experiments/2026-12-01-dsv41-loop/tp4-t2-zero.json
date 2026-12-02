@@ -5,7 +5,7 @@
   },
   "set": {
     "environment": {
-      "DSV41_LOOP_DIR": "/cache/loop-adapters/r5a-000300",
+      "DSV41_LOOP_DIR": "/opt/spark-ds41f/loop-adapters/r5a-000300",
       "DSV41_LOOP_DEPTH": "2",
       "DSV41_LOOP_ZERO": "1",
       "DSV41_LOOP_CD_OMEGA": "0.0"

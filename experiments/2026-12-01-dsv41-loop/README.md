@@ -58,21 +58,25 @@ Evaluate native recurrent-depth stem looping and `LoopCD-Hidden` contrast inside
     `aux_hidden_states` capture only on the final pass, and prefetching `L24`
     from `L35`'s pre-reduce L2 prefetch hook on non-final loop-back passes.
 
-## Staging the Adapter on Spark Nodes
+## Bundled Adapter (`R5-A@300`)
 
-`releases/spark-ds41f-1126/cluster.json` mounts `{checkout}/cache` at `/cache`
-inside every rank container. Stage the unpacked `r5a-000300` directory to every
-participating node's `<checkout>/cache/loop-adapters/r5a-000300`:
+The `r5a-000300` adapter from
+`jasontitus/dsv41-loop-eval` release `v0.2.0-r5a300`
+(`dsv41-loop-adapter-r5a-000300.tar.gz`,
+`sha256:fee1fed0988a1420580e1843502cda97c3aafb900ecdf8b112c63f6b73c0c40c`) is
+bundled directly in
+`experiments/2026-12-01-dsv41-loop/adapters/r5a-000300/`:
 
-```bash
-# Example from Mac to each Spark node's checkout cache directory:
-for host in dgx1 dgx2 dgx3 dgx4; do
-  ssh "$host" 'mkdir -p ~/spark-ds41f/cache/loop-adapters'
-  rsync -az --delete \
-    ../dsv41-loop-eval/dsv41-loop-adapter-r5a-000300/adapters/r5a-000300/ \
-    "${host}:~/spark-ds41f/cache/loop-adapters/r5a-000300/"
-done
-```
+- `entry.safetensors` (`sha256:70ff56c95a45de6434b079bccc87eb3eee0c307b599d73e5568a344af8b8a4fe`)
+- `core/adapter.safetensors` (`sha256:5118b7375c766ea66c1459e105b52d486d4a52c4a925fbeded68e8373ebd2c45`)
+- `coda/adapter.safetensors` (`sha256:7515059ce1c5923f16a37031cbb6488cbe87f327d5e52e0aa511cdb697db539c`)
+
+Every profile under `experiments/2026-12-01-dsv41-loop/` mounts
+`{checkout}/experiments/2026-12-01-dsv41-loop/adapters` read-only at
+`/opt/spark-ds41f/loop-adapters` and sets
+`DSV41_LOOP_DIR=/opt/spark-ds41f/loop-adapters/r5a-000300`. Running
+`bin/spark cluster sync --apply` distributes the exact verified adapter files
+with the Git checkout—no manual `rsync` to Spark nodes is required.
 
 ## Path A: Build Dedicated Image (`spark-ds41f:candidate-78-loop`) on a DGX Spark
 
