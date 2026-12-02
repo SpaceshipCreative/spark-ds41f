@@ -78,9 +78,13 @@ class LayerProgress:
             if event_factory is not None
             else torch.cuda.Event(blocking=True, external=True)
         )
-        self._handle = layers[layer].register_forward_pre_hook(self._record)
+        self._handle = layers[layer].register_forward_pre_hook(
+            self._record, with_kwargs=True
+        )
 
-    def _record(self, module: nn.Module, args) -> None:
+    def _record(self, module: nn.Module, args, kwargs) -> None:
+        if not kwargs.get("is_final_pass", True):
+            return
         if getattr(module, "_dsv41_skip_late_admission", False):
             return
         self.event.record()

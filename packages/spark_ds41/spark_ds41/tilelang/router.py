@@ -41,6 +41,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     FusedTopKBiasRouter,
 )
+from spark_ds41.model.loop import apply_lora_add, current_loop_ffn_context
 from spark_ds41.tilelang import pdl, prepare
 
 _MASK_THREADS = 256
@@ -896,12 +897,18 @@ class TileKernelsRouter(FusedTopKBiasRouter):
             ced_decoder=getattr(self, "_ds41_is_ced_decoder", False),
             sp_rows=sp_rows,
         )
+        ctx = current_loop_ffn_context()
+        lora_active = ctx.lora_active if ctx is not None else False
+        bias_p1 = getattr(self, "_dsv41_bias_p1", None) if lora_active else None
+        active_bias = (
+            bias_p1 if bias_p1 is not None else self.e_score_correction_bias.data
+        )
         topk_ids, topk_weights = _topk_gate(
             router_logits,
             self.top_k,
             self.routed_scaling_factor,
             mask=mask,
-            bias=self.e_score_correction_bias.data,
+            bias=active_bias,
             image_bias=image_bias,
             image_token_mask=image_token_mask,
         )
@@ -1188,6 +1195,8 @@ class TileLangGateRouter(TileKernelsRouter):
     def _gates_every_row(self) -> bool:
         """Whether every forward's rows take TileKernels' gate path: a gate without
         split-K decode rows, or forwards that can have more rows than they."""
+        if getattr(self, "_dsv41_router_lora", None) is not None:
+            return True
         gate = self.gate
         return not (
             gate.tilelang_shards > 1
@@ -1287,9 +1296,29 @@ class TileLangGateRouter(TileKernelsRouter):
             if post_gate is not None:
                 post_gate()
             return provided
+        ctx = current_loop_ffn_context()
+        lora_active = ctx.lora_active if ctx is not None else False
+        router_lora = (
+            getattr(self, "_dsv41_router_lora", None) if lora_active else None
+        )
+        has_router_lora = (
+            router_lora is not None and router_lora.router_lora is not None
+        )
         specs = _partial_specs(gate, x.shape[0])
-        if not specs:
+        if not specs or has_router_lora:
             logits, _ = gate(x)
+            if has_router_lora:
+                scale_mult = ctx.lora_scale_mult if ctx is not None else 1.0
+                token_mask = ctx.token_mask if ctx is not None else None
+                apply_lora_add(
+                    x,
+                    router_lora.router_lora[0],
+                    router_lora.router_lora[1],
+                    logits,
+                    scale=router_lora.scale * scale_mult,
+                    use_tilelang=getattr(router_lora, "use_tilelang", True),
+                    token_mask=token_mask,
+                )
             if post_gate is not None:
                 post_gate()
             return super()._compute_routing(
@@ -1327,7 +1356,8 @@ class TileLangGateRouter(TileKernelsRouter):
         topk_weights = torch.empty(
             rows, self.top_k, dtype=torch.float32, device=x.device
         )
-        bias = self.e_score_correction_bias.data
+        bias_p1 = getattr(self, "_dsv41_bias_p1", None) if lora_active else None
+        bias = bias_p1 if bias_p1 is not None else self.e_score_correction_bias.data
         if (
             self._no_image is None
             or self._no_image.device != x.device

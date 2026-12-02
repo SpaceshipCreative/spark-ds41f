@@ -88,7 +88,14 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
-from spark_ds41.model.loop import lora_delta, paired_lora_deltas
+from spark_ds41.model.loop import (
+    apply_lora_add,
+    apply_lora_mxfp8_add,
+    apply_paired_lora_add,
+    current_loop_ffn_context,
+    loop_ffn_context,
+    lora_delta,
+)
 
 _TILELANG_MXFP8_HELPERS: tuple[Callable, Callable] | None = None
 
@@ -163,16 +170,37 @@ class DeepseekV4MLP(nn.Module):
         else:
             self.act_fn = SiluAndMul()
 
-    def forward(self, x):
+    def forward(
+        self,
+        x,
+        *,
+        lora_active: bool | None = None,
+        lora_scale_mult: float | None = None,
+        token_mask: torch.Tensor | None = None,
+    ):
         gate_up, _ = self.gate_up_proj(x)
-        lora = (
-            getattr(self, "_dsv41_lora", None)
-            if getattr(self, "_dsv41_lora_active", False)
-            else None
-        )
+        ctx = current_loop_ffn_context()
+        if lora_active is None:
+            active = (
+                ctx.lora_active
+                if ctx is not None
+                else getattr(self, "_dsv41_lora_active", False)
+            )
+        else:
+            active = bool(lora_active)
+        if token_mask is None and ctx is not None:
+            token_mask = ctx.token_mask
+        lora = getattr(self, "_dsv41_lora", None) if active else None
         if lora is not None and (
             lora.w1 is not None or lora.w3 is not None or lora.w2 is not None
         ):
+            scale_mult = (
+                (ctx.lora_scale_mult if ctx is not None else 1.0)
+                if lora_scale_mult is None
+                else float(lora_scale_mult)
+            )
+            eff_scale = lora.scale * scale_mult
+            use_tl = getattr(lora, "use_tilelang", True)
             if lora.w1 is not None or lora.w3 is not None:
                 inter_local = gate_up.shape[-1] // 2
                 w13_a = getattr(lora, "w13_a", None)
@@ -181,30 +209,39 @@ class DeepseekV4MLP(nn.Module):
                     and lora.w1 is not None
                     and lora.w3 is not None
                 ):
-                    d1, d3 = paired_lora_deltas(
+                    apply_paired_lora_add(
                         x,
                         w13_a,
                         lora.w1[0].shape[1],
                         lora.w1[1],
                         lora.w3[1],
-                        lora.scale,
-                        lora.scale,
-                        gate_up.dtype,
+                        gate_up,
+                        n0=inter_local,
+                        scale0=eff_scale,
+                        scale1=eff_scale,
+                        use_tilelang=use_tl,
+                        token_mask=token_mask,
                     )
-                    gate_up[..., :inter_local].add_(d1)
-                    gate_up[..., inter_local:].add_(d3)
                 else:
                     if lora.w1 is not None:
-                        gate_up[..., :inter_local].add_(
-                            lora_delta(
-                                x, lora.w1[0], lora.w1[1], lora.scale, gate_up.dtype
-                            )
+                        apply_lora_add(
+                            x,
+                            lora.w1[0],
+                            lora.w1[1],
+                            gate_up[..., :inter_local],
+                            scale=eff_scale,
+                            use_tilelang=use_tl,
+                            token_mask=token_mask,
                         )
                     if lora.w3 is not None:
-                        gate_up[..., inter_local:].add_(
-                            lora_delta(
-                                x, lora.w3[0], lora.w3[1], lora.scale, gate_up.dtype
-                            )
+                        apply_lora_add(
+                            x,
+                            lora.w3[0],
+                            lora.w3[1],
+                            gate_up[..., inter_local:],
+                            scale=eff_scale,
+                            use_tilelang=use_tl,
+                            token_mask=token_mask,
                         )
             forward_mxfp8 = getattr(self.act_fn, "forward_mxfp8", None)
             use_mxfp8 = getattr(self.down_proj, "tilelang_mxfp8_input", False)
@@ -214,6 +251,54 @@ class DeepseekV4MLP(nn.Module):
                 with provide_mxfp8(act_q):
                     out, _ = self.down_proj(act_q.rows)
                 return out.view(*gate_up.shape[:-1], out.shape[-1])
+            use_fused_mxfp8_w2 = (
+                lora.w2 is not None
+                and forward_mxfp8 is not None
+                and use_mxfp8
+                and use_tl
+                and lora.w2[0].shape[0] % 32 == 0
+                and (
+                    gate_up.is_cuda
+                    or getattr(self.act_fn, "mxfp8_output", False)
+                )
+            )
+            if use_fused_mxfp8_w2:
+                _, provide_mxfp8 = _tilelang_mxfp8_helpers()
+                act_q = forward_mxfp8(gate_up)
+                with provide_mxfp8(act_q):
+                    out, _ = self.down_proj(act_q.rows)
+                rows = act_q.rows.shape[0]
+                out_2d = out.reshape(rows, out.shape[-1])
+                if getattr(self.down_proj, "reduce_results", False) and (
+                    get_tensor_model_parallel_world_size() > 1
+                ):
+                    d = torch.zeros_like(out_2d)
+                    apply_lora_mxfp8_add(
+                        act_q.values,
+                        act_q.scales,
+                        lora.w2[0],
+                        lora.w2[1],
+                        d,
+                        scale=eff_scale,
+                        rows=rows,
+                        use_tilelang=use_tl,
+                        token_mask=token_mask,
+                    )
+                    d = tensor_model_parallel_all_reduce(d)
+                    out_2d.add_(d)
+                else:
+                    apply_lora_mxfp8_add(
+                        act_q.values,
+                        act_q.scales,
+                        lora.w2[0],
+                        lora.w2[1],
+                        out_2d,
+                        scale=eff_scale,
+                        rows=rows,
+                        use_tilelang=use_tl,
+                        token_mask=token_mask,
+                    )
+                return out_2d.view(*gate_up.shape[:-1], out.shape[-1])
             act = self.act_fn(gate_up)
             if use_mxfp8:
                 cast_mxfp8, provide_mxfp8 = _tilelang_mxfp8_helpers()
@@ -225,12 +310,29 @@ class DeepseekV4MLP(nn.Module):
             else:
                 out, _ = self.down_proj(act)
             if lora.w2 is not None:
-                d = lora_delta(act, lora.w2[0], lora.w2[1], lora.scale, out.dtype)
                 if getattr(self.down_proj, "reduce_results", False) and (
                     get_tensor_model_parallel_world_size() > 1
                 ):
+                    d = lora_delta(act, lora.w2[0], lora.w2[1], eff_scale, out.dtype)
+                    if token_mask is not None:
+                        m = token_mask[: d.shape[0]].to(
+                            device=d.device, dtype=torch.bool
+                        )
+                        while m.ndim < d.ndim:
+                            m = m.unsqueeze(-1)
+                        d = torch.where(m, d, torch.zeros_like(d))
                     d = tensor_model_parallel_all_reduce(d)
-                out.add_(d)
+                    out.add_(d)
+                else:
+                    apply_lora_add(
+                        act,
+                        lora.w2[0],
+                        lora.w2[1],
+                        out,
+                        scale=eff_scale,
+                        use_tilelang=use_tl,
+                        token_mask=token_mask,
+                    )
             return out
         forward_mxfp8 = getattr(self.act_fn, "forward_mxfp8", None)
         if forward_mxfp8 is not None and getattr(
@@ -1143,6 +1245,10 @@ class DeepseekV4MoE(nn.Module):
         input_ids: torch.Tensor | None = None,
         *,
         reduce_scatter_rows: int | None = None,
+        lora_active: bool = False,
+        lora_scale_mult: float = 1.0,
+        is_final_pass: bool = True,
+        token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Route ``hidden_states`` through the experts.
 
@@ -1158,6 +1264,21 @@ class DeepseekV4MoE(nn.Module):
             raise ValueError("DeepSeek V4 vision MoE routing requires input_ids.")
 
         if not self.use_mega_moe:
+            if (
+                lora_active
+                or not is_final_pass
+                or lora_scale_mult != 1.0
+                or token_mask is not None
+            ):
+                with loop_ffn_context(
+                    lora_active=lora_active,
+                    lora_scale_mult=lora_scale_mult,
+                    is_final_pass=is_final_pass,
+                    token_mask=token_mask,
+                ):
+                    return self._forward_fused_moe(
+                        hidden_states, input_ids, reduce_scatter_rows
+                    )
             return self._forward_fused_moe(
                 hidden_states, input_ids, reduce_scatter_rows
             )
@@ -1166,13 +1287,35 @@ class DeepseekV4MoE(nn.Module):
 
         org_shape = hidden_states.shape
         router_logits, _ = self.gate(hidden_states)
+        router_lora = (
+            getattr(self.gate, "_dsv41_router_lora", None) if lora_active else None
+        )
+        if router_lora is not None and router_lora.router_lora is not None:
+            eff_scale = router_lora.scale * float(lora_scale_mult)
+            apply_lora_add(
+                hidden_states,
+                router_lora.router_lora[0],
+                router_lora.router_lora[1],
+                router_logits,
+                scale=eff_scale,
+                use_tilelang=getattr(router_lora, "use_tilelang", True),
+                token_mask=token_mask,
+            )
+        bias_p1 = getattr(self.gate, "_dsv41_bias_p1", None) if lora_active else None
+        active_bias = (
+            bias_p1
+            if bias_p1 is not None
+            else (
+                self.gate.e_score_correction_bias.data
+                if self.gate.e_score_correction_bias is not None
+                else None
+            )
+        )
         topk_weights, topk_ids = fused_topk_bias(
             hidden_states=hidden_states,
             gating_output=router_logits,
             scoring_func=self.scoring_func,
-            e_score_correction_bias=self.gate.e_score_correction_bias.data
-            if self.gate.e_score_correction_bias is not None
-            else None,
+            e_score_correction_bias=active_bias,
             topk=self.n_activated_experts,
             renormalize=self.renormalize,
             indices_type=self.hash_indices_dtype,
@@ -1196,7 +1339,16 @@ class DeepseekV4MoE(nn.Module):
             self.shared_experts is not None
             and not self.experts.has_fused_shared_experts
         ):
-            shared_output = self.shared_experts(hidden_states)
+            shared_output = (
+                self.shared_experts(
+                    hidden_states,
+                    lora_active=lora_active,
+                    lora_scale_mult=lora_scale_mult,
+                    token_mask=token_mask,
+                )
+                if lora_active or lora_scale_mult != 1.0 or token_mask is not None
+                else self.shared_experts(hidden_states)
+            )
             final_hidden_states += shared_output
 
         return final_hidden_states.view(org_shape)

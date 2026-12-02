@@ -773,6 +773,7 @@ def test_deepseek_v4_model_looped_forward_gate0_and_swa_isolation(
                     self.swa_cache_layer = base_cache
                     self._base_swa_cache_layer = base_cache
                     self.pass_swa_caches = pass_caches
+                    self._swa_caches = (base_cache, *pass_caches)
                     self._dsv41_lora = None
                     self._dsv41_lora_active = False
                     self.is_index_source = True
@@ -785,17 +786,27 @@ def test_deepseek_v4_model_looped_forward_gate0_and_swa_isolation(
                     self.head_dim = 8
                     self.o_lora_rank = 4
 
-                def forward(self, positions, x, scaling):
-                    self.swa_cache_layer.writes.append(x.detach().clone())
+                def forward(
+                    self,
+                    positions,
+                    x,
+                    scaling,
+                    *,
+                    pass_idx: int = 0,
+                    lora_active: bool = False,
+                    lora_scale_mult: float = 1.0,
+                    mirror_pass_idx: int | None = None,
+                ):
+                    self._swa_caches[pass_idx].writes.append(x.detach().clone())
                     out = x * (1.0 + 0.05 * (idx + 1))
-                    if self._dsv41_lora_active and self._dsv41_lora is not None:
+                    if lora_active and self._dsv41_lora is not None:
                         a, b = self._dsv41_lora.wo_b
                         if torch.count_nonzero(b) > 0:
                             out = out + lora_delta(
                                 x[:, : a.shape[0]],
                                 a,
                                 b,
-                                self._dsv41_lora.scale,
+                                self._dsv41_lora.scale * lora_scale_mult,
                                 x.dtype,
                             )
                     return out
@@ -809,17 +820,25 @@ def test_deepseek_v4_model_looped_forward_gate0_and_swa_isolation(
                         _dsv41_lora_active=False,
                     )
 
-                def forward(self, x, ids):
+                def forward(
+                    self,
+                    x,
+                    ids,
+                    *,
+                    lora_active: bool = False,
+                    lora_scale_mult: float = 1.0,
+                    is_final_pass: bool = True,
+                ):
                     out = x * 0.5
                     shexp = self.shared_experts
-                    if shexp._dsv41_lora_active and shexp._dsv41_lora is not None:
+                    if lora_active and shexp._dsv41_lora is not None:
                         a, b = shexp._dsv41_lora.w2
                         if torch.count_nonzero(b) > 0:
                             out = out + lora_delta(
                                 x[:, : a.shape[0]],
                                 a,
                                 b,
-                                shexp._dsv41_lora.scale,
+                                shexp._dsv41_lora.scale * lora_scale_mult,
                                 x.dtype,
                             )
                     return out
@@ -931,14 +950,14 @@ def test_deepseek_v4_model_looped_forward_gate0_and_swa_isolation(
     # Late admission on a core layer must fire exactly once (final pass), never per pass.
     from spark_ds41.worker.late_admission import LayerProgress
 
-    recorded: list[tuple[int, bool]] = []
+    recorded: list[tuple[int, int]] = []
 
     class _FakeEvent:
         def record(self) -> None:
             recorded.append(
                 (
+                    len(t2_la.layers[2].attn._base_swa_cache_layer.writes),
                     len(t2_la.layers[2].attn.pass_swa_caches[0].writes),
-                    t2_la.layers[2].attn._dsv41_lora_active,
                 )
             )
 
@@ -962,8 +981,9 @@ def test_deepseek_v4_model_looped_forward_gate0_and_swa_isolation(
     progress = LayerProgress(t2_la, layer=2, event_factory=_FakeEvent)
     out_t2_la, _ = native.DeepseekV4Model.forward(t2_la, ids, positions, None)
     assert len(recorded) == 1
-    # Layer 2 pre-hook fired at start of Pass 1 (lora_active=True), not Pass 0.
-    assert recorded[0] == (0, True)
+    # Layer 2 pre-hook fired at start of Pass 1 (Pass 0 done -> 1 write, Pass 1 -> 0 writes).
+    assert recorded[0] == (1, 0)
+    assert t2_la.layers[2].attn._dsv41_lora_active is False
     assert getattr(t2_la.layers[2], "_dsv41_skip_late_admission", False) is False
     assert getattr(t2_la.layers[3], "_dsv41_loop_next_prefetch", False) is False
     progress._handle.remove()
@@ -1195,6 +1215,7 @@ def test_load_loop_bundle_rejects_bad_entry_shapes(tmp_path: Path) -> None:
 
 
 def test_shared_mlp_keeps_mxfp8_input_when_lora_active(monkeypatch) -> None:
+    pytest.importorskip("vllm.envs")
     import contextlib
 
     import spark_ds41.model.moe as moe_mod
@@ -1317,6 +1338,7 @@ def test_shared_mlp_keeps_mxfp8_input_when_lora_active(monkeypatch) -> None:
 
 
 def test_build_l2_prefetch_dispatches_loop_next_on_non_final_pass(monkeypatch) -> None:
+    pytest.importorskip("vllm.envs")
     import spark_ds41.model.model as native
 
     issued: list[tuple[str, int]] = []

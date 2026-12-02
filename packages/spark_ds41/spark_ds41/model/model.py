@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import copy
 import inspect
 import json
@@ -68,10 +69,10 @@ from spark_ds41.model.engram import Engram, EngramLayout, NgramHashState
 from spark_ds41.engram_rows import host_hash
 from spark_ds41.model.glp import glp_steering
 from spark_ds41.model.loop import (
-    entry_apply,
-    loop_cd,
+    current_loop_ffn_context,
+    loop_pass_skip_context,
     loop_state,
-    set_layer_loop_state,
+    should_mhc_pre_skip_bf16,
 )
 
 if typing.TYPE_CHECKING:
@@ -117,7 +118,9 @@ class DeepseekV4DecoderLayer(nn.Module):
         *,
         num_loop_passes: int = 1,
         has_wo_lora: bool = False,
+        has_wo_a_lora: bool | None = None,
         has_shared_expert_lora: bool = False,
+        use_tilelang_loop: bool = True,
     ):
         super().__init__()
 
@@ -141,6 +144,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         if num_loop_passes != 1 or has_wo_lora:
             attn_kwargs["num_loop_passes"] = num_loop_passes
             attn_kwargs["has_wo_lora"] = has_wo_lora
+            if has_wo_a_lora is not None:
+                attn_kwargs["has_wo_a_lora"] = has_wo_a_lora
         self.attn = _select_dsv4_attn_cls(vllm_config)(
             vllm_config,
             prefix=f"{prefix}.attn",
@@ -195,7 +200,11 @@ class DeepseekV4DecoderLayer(nn.Module):
                 shared.act_fn,
                 shared_width,
                 mxfp8_output=shared_mxfp8,
-                also_bf16=shared_mxfp8 and has_shared_expert_lora,
+                also_bf16=(
+                    shared_mxfp8
+                    and has_shared_expert_lora
+                    and not use_tilelang_loop
+                ),
             )
             if (
                 getattr(
@@ -224,6 +233,8 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         self.attn_norm = kernels.rms_norm(self.hidden_size, self.rms_norm_eps)
         self.ffn_norm = kernels.rms_norm(self.hidden_size, self.rms_norm_eps)
+        self._dsv41_attn_norm_p1: torch.Tensor | None = None
+        self._dsv41_ffn_norm_p1: torch.Tensor | None = None
         self.hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
@@ -364,11 +375,13 @@ class DeepseekV4DecoderLayer(nn.Module):
                 p_default=hooked,
                 p_loop=plan_loop_next,
             ):
-                plan = (
-                    p_loop
-                    if getattr(layer, "_dsv41_loop_next_prefetch", False)
-                    else p_default
+                ctx = current_loop_ffn_context()
+                use_loop_next = (
+                    not ctx.is_final_pass
+                    if ctx is not None
+                    else getattr(layer, "_dsv41_loop_next_prefetch", False)
                 )
+                plan = p_loop if use_loop_next else p_default
                 if plan is not None:
                     l2_prefetch.issue(plan, n)
 
@@ -418,6 +431,13 @@ class DeepseekV4DecoderLayer(nn.Module):
         layer_idx: int = 0,
         steer_rows: torch.Tensor | None = None,
         encoder_only: bool = False,
+        pass_idx: int = 0,
+        lora_active: bool = False,
+        is_final_pass: bool = True,
+        lora_scale_mult: float = 1.0,
+        mirror_pass_idx: int | None = None,
+        slot_skip_mask: torch.Tensor | None = None,
+        token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if isinstance(x, list):
             # Pop the caller's carry list in place so nn.Module.__call__'s *args
@@ -468,27 +488,35 @@ class DeepseekV4DecoderLayer(nn.Module):
         pre_kwargs: dict[str, typing.Any] = {}
         if aux_out is not None:
             pre_kwargs["aux_out"] = aux_out
-        if (
-            ced_indices is None
-            and sp_rows is None
-            and not getattr(self.attn, "_dsv41_lora_active", False)
-            and isinstance(self.attn, DeepseekV4Attention)
-            and self.attn.compressor is None
-            and self.attn.indexer is None
-            and getattr(self.attn.fused_wqa_wkv, "tilelang_mxfp8_input", False)
-            and kernels.is_native_linear_method(
+        attn_lora_on = lora_active or getattr(self.attn, "_dsv41_lora_active", False)
+        if isinstance(self.attn, DeepseekV4Attention) and should_mhc_pre_skip_bf16(
+            ced_indices=ced_indices,
+            sp_rows=sp_rows,
+            lora_active=attn_lora_on,
+            attn_lora=getattr(self.attn, "_dsv41_lora", None),
+            has_compressor=self.attn.compressor is not None,
+            has_indexer=self.attn.indexer is not None,
+            fused_wqa_wkv_mxfp8=getattr(
+                self.attn.fused_wqa_wkv, "tilelang_mxfp8_input", False
+            ),
+            native_linear_method=kernels.is_native_linear_method(
                 getattr(self.attn.fused_wqa_wkv, "quant_method", None)
-            )
-            and _mhc_accepts_write_bf16(self.mhc)
+            ),
+            mhc_accepts_write_bf16=_mhc_accepts_write_bf16(self.mhc),
         ):
             pre_kwargs["write_bf16"] = False
+        attn_norm_weight = (
+            self._dsv41_attn_norm_p1
+            if lora_active and getattr(self, "_dsv41_attn_norm_p1", None) is not None
+            else self.attn_norm.weight
+        )
         # x_q: x's MXFP8 cast for the sublayer's projections.
         residual, post_mix, res_mix, x, attn_pre, x_q = self.mhc.pre(
             residual,
             fn,
             self.hc_attn_scale,
             self.hc_attn_base,
-            self.attn_norm.weight,
+            attn_norm_weight,
             pre_mix,
             previous_output=previous_output,
             previous_post=post_mix if previous_output is not None else None,
@@ -535,18 +563,42 @@ class DeepseekV4DecoderLayer(nn.Module):
                     if ced_input_ids is None
                     else ced_input_ids
                 )
+        attn_loop_kwargs: dict[str, typing.Any] = (
+            {
+                "pass_idx": pass_idx,
+                "lora_active": lora_active,
+                "lora_scale_mult": lora_scale_mult,
+                "mirror_pass_idx": mirror_pass_idx,
+                "slot_skip_mask": slot_skip_mask,
+                "token_mask": token_mask,
+            }
+            if (
+                pass_idx != 0
+                or lora_active
+                or lora_scale_mult != 1.0
+                or mirror_pass_idx is not None
+                or slot_skip_mask is not None
+                or token_mask is not None
+            )
+            else {}
+        )
         if sp_rows is None:
             with kernels.mxfp8_inputs(x_q):
-                x = self.attn(positions, x, None)
+                x = self.attn(positions, x, None, **attn_loop_kwargs)
         else:
             # SP: attention gathers every row and reduce-scatters its output.
             with sp_prefill.activate(sp_rows), kernels.mxfp8_inputs(x_q):
-                x = self.attn(positions, x, None)
+                x = self.attn(positions, x, None, **attn_loop_kwargs)
             if sp_rows.unreduced:
                 x = sp_prefill.unreduced_parts(x)
         del x_q
         if glp is not None:
             glp.steer_attn(layer_idx, x, steer_rows)
+        ffn_norm_weight = (
+            self._dsv41_ffn_norm_p1
+            if lora_active and getattr(self, "_dsv41_ffn_norm_p1", None) is not None
+            else self.ffn_norm.weight
+        )
         residual, post_mix, res_mix, x, ffn_pre, x_q = self.mhc.post_pre(
             x,
             residual,
@@ -555,13 +607,28 @@ class DeepseekV4DecoderLayer(nn.Module):
             self.hc_ffn_fn,
             self.hc_ffn_scale,
             self.hc_ffn_base,
-            self.ffn_norm.weight,
+            ffn_norm_weight,
             attn_pre,
         )
         del attn_pre
+        ffn_loop_kwargs: dict[str, typing.Any] = (
+            {
+                "lora_active": lora_active,
+                "lora_scale_mult": lora_scale_mult,
+                "is_final_pass": is_final_pass,
+                "token_mask": token_mask,
+            }
+            if (
+                lora_active
+                or not is_final_pass
+                or lora_scale_mult != 1.0
+                or token_mask is not None
+            )
+            else {}
+        )
         if sp_rows is None:
             with kernels.mxfp8_inputs(x_q):
-                x = self.ffn(x, input_ids)
+                x = self.ffn(x, input_ids, **ffn_loop_kwargs)
             del x_q
         else:
             # SP: route local rows, gather MXFP8 + routes, and reduce-scatter.
@@ -576,6 +643,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     rows,
                     input_ids,
                     reduce_scatter_rows=sp_rows.padded_rows,
+                    **ffn_loop_kwargs,
                 )
             del rows
             if sp_rows.unreduced:
@@ -755,9 +823,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 lid = extract_layer_index(layer_prefix)
                 loop_kwargs["num_loop_passes"] = self.loop.num_passes_for_layer(lid)
                 loop_kwargs["has_wo_lora"] = self.loop.has_wo_lora(lid)
+                loop_kwargs["has_wo_a_lora"] = self.loop.has_wo_a_lora(lid) or (
+                    not self.loop.use_tilelang and self.loop.has_wo_lora(lid)
+                )
                 loop_kwargs["has_shared_expert_lora"] = (
                     self.loop.has_shared_expert_lora(lid)
                 )
+                loop_kwargs["use_tilelang_loop"] = self.loop.use_tilelang
             return DeepseekV4DecoderLayer(
                 vllm_config,
                 prefix=layer_prefix,
@@ -1073,6 +1145,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 prepare.call(columns.zero_packs_kernel),
                 *l2_prefetch.kernel_calls(),
                 *collapse,
+                *(self.loop.tilelang_calls(self) if self.loop is not None else ()),
             ],
             warm=_warm_model_runtime,
         )
@@ -1096,6 +1169,44 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         loop = getattr(self, "loop", None)
         if loop is not None:
             loop.bind_weights(self)
+
+    def _is_prefill_step(
+        self, loop: typing.Any, ced_indices: torch.Tensor | None
+    ) -> bool:
+        if ced_indices is not None:
+            return True
+        if not is_forward_context_available():
+            return False
+        attn_metadata = getattr(get_forward_context(), "attn_metadata", None)
+        if not isinstance(attn_metadata, dict):
+            return False
+        first_core_attn = getattr(self.layers[loop.core_start], "attn", None)
+        if first_core_attn is None:
+            return False
+        swa_cache = (
+            first_core_attn._swa_cache_for_pass(0)
+            if hasattr(first_core_attn, "_swa_cache_for_pass")
+            else getattr(first_core_attn, "swa_cache_layer", None)
+        )
+        if swa_cache is None or swa_cache.prefix not in attn_metadata:
+            return False
+        swa_meta = first_core_attn._query_metadata(attn_metadata[swa_cache.prefix])
+        return not bool(getattr(swa_meta, "is_decode", True))
+
+    def _can_eager_skip_all_halted(self, loop: typing.Any) -> bool:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return False
+        if self.glp is not None:
+            return False
+        if any(
+            (lid + 1) in self.aux_hidden_state_layers
+            for lid in range(loop.core_start, loop.core_end)
+        ):
+            return False
+        for lid in range(loop.core_start, loop.core_end):
+            if getattr(self.layers[lid], "_forward_pre_hooks", None):
+                return False
+        return True
 
     def forward(
         self,
@@ -1246,6 +1357,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             capture_aux: bool = True,
             allow_glp: bool = True,
             boundary_stop_next: bool = False,
+            pass_idx: int = 0,
+            lora_active: bool = False,
+            is_final_pass: bool = True,
+            lora_scale_mult: float = 1.0,
+            mirror_pass_idx: int | None = None,
+            slot_skip_mask: torch.Tensor | None = None,
+            token_mask: torch.Tensor | None = None,
         ) -> tuple[bool, typing.Any]:
             nonlocal sp, positions, input_ids, steer_rows, decoder_compacted
             nonlocal hidden_states, residual, post_mix, res_mix, pre_mix
@@ -1289,6 +1407,27 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             carry = [residual, res_mix, post_mix, pre_mix, hidden_states]
             hidden_states = pre_mix = post_mix = res_mix = residual = None
             active_glp = self.glp if allow_glp else None
+            step_loop_kwargs: dict[str, typing.Any] = (
+                {
+                    "pass_idx": pass_idx,
+                    "lora_active": lora_active,
+                    "is_final_pass": is_final_pass,
+                    "lora_scale_mult": lora_scale_mult,
+                    "mirror_pass_idx": mirror_pass_idx,
+                    "slot_skip_mask": slot_skip_mask,
+                    "token_mask": token_mask,
+                }
+                if (
+                    pass_idx != 0
+                    or lora_active
+                    or not is_final_pass
+                    or lora_scale_mult != 1.0
+                    or mirror_pass_idx is not None
+                    or slot_skip_mask is not None
+                    or token_mask is not None
+                )
+                else {}
+            )
             hidden_states, residual, post_mix, res_mix, pre_mix = cur_layer(
                 carry,
                 positions,
@@ -1308,6 +1447,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 layer_idx=idx,
                 steer_rows=steer_rows if allow_glp else None,
                 encoder_only=boundary_encoder_only,
+                **step_loop_kwargs,
             )
             if getattr(cur_layer, "engram", None) is not None:
                 if self._pending_engram_stage is not None:
@@ -1505,119 +1645,159 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         False,
                     )
                 )
+                selective = loop.selective if loop.depth > 1 else "off"
+                skip_prefill = (
+                    selective == "prefill_skip"
+                    and self._is_prefill_step(loop, ced_indices)
+                )
+                adaptive_mode = selective == "adaptive"
+                mirror_p0 = 1 if (skip_prefill or adaptive_mode) else None
+
                 s_first: torch.Tensor | None = None
+                s_pre_first: torch.Tensor | None = None
                 s_prev: torch.Tensor | None = None
                 s_curr: torch.Tensor | None = None
                 s_pre_curr: torch.Tensor | None = None
-                try:
-                    for p in range(loop.depth):
-                        if (
-                            p > 0
-                            and saved_topk is not None
-                            and topk_buf is not None
-                        ):
-                            topk_buf[: positions.shape[0]].copy_(saved_topk)
-                        is_final_pass = p == loop.depth - 1
-                        if p == 0:
+                run_p1: torch.Tensor | None = None
+                pass1_skip: torch.Tensor | None = None
+                ran_multi_pass = False
+
+                for p in range(loop.depth):
+                    if (
+                        p > 0
+                        and saved_topk is not None
+                        and topk_buf is not None
+                    ):
+                        topk_buf[: positions.shape[0]].copy_(saved_topk)
+                    is_final_pass = True if skip_prefill else (p == loop.depth - 1)
+                    if p == 0:
+                        pass_in = (
+                            anchor_h
+                            if anchor_readonly or loop.depth == 1 or skip_prefill
+                            else anchor_h.clone()
+                        )
+                        pre_in = anchor_pre
+                    else:
+                        if loop.entry_is_zero(p):
                             pass_in = (
                                 anchor_h
-                                if anchor_readonly or loop.depth == 1
+                                if anchor_readonly or is_final_pass
                                 else anchor_h.clone()
                             )
+                            pre_in = anchor_pre
                         else:
-                            ew = loop.entries[min(p, loop.bundle.passes - 1)]
-                            if ew.is_zero:
-                                pass_in = (
-                                    anchor_h
-                                    if anchor_readonly or is_final_pass
-                                    else anchor_h.clone()
-                                )
-                            else:
-                                assert s_curr is not None
-                                pass_in = entry_apply(
-                                    anchor_h,
-                                    s_curr,
-                                    ew.gs,
-                                    ew.gm,
-                                    ew.a,
-                                    ew.b,
-                                    zero_short_circuit=False,
-                                )
-                        lora_on = (p >= 1) or loop.bundle.control
-                        for lid in range(loop.core_start, loop.core_end):
-                            set_layer_loop_state(
-                                self.layers[lid],
-                                pass_idx=p,
-                                lora_active=lora_on,
-                                skip_late_admission=not is_final_pass,
-                            )
-                        self.layers[
-                            loop.core_end - 1
-                        ]._dsv41_loop_next_prefetch = not is_final_pass
-                        hidden_states = pass_in
-                        pre_mix = anchor_pre
-                        post_mix = res_mix = residual = None
+                            assert s_curr is not None
+                            pass_in = loop.apply_entry(p, anchor_h, s_curr)
+                            pre_in = loop.blend_pre_mix(p, anchor_pre, s_pre_curr)
+                    lora_on = (p >= 1) or loop.bundle.control
+                    hidden_states = pass_in
+                    pre_mix = pre_in
+                    post_mix = res_mix = residual = None
+                    step_mirror = mirror_p0 if p == 0 else None
+                    step_slot_skip = pass1_skip if p >= 1 else None
+                    skip_ctx = (
+                        loop_pass_skip_context(pass1_skip)
+                        if (p >= 1 and pass1_skip is not None)
+                        else contextlib.nullcontext()
+                    )
+                    with skip_ctx:
                         for idx in range(loop.core_start, loop.core_end):
                             layer = self.layers[idx]
+                            layer_scale_mult = (
+                                loop.tau_lora_mult(idx, p) if lora_on else 1.0
+                            )
                             done, early = _step_layer(
                                 idx,
                                 layer,
                                 capture_aux=is_final_pass,
                                 allow_glp=is_final_pass,
                                 boundary_stop_next=(idx + 1 == loop.core_end),
+                                pass_idx=p,
+                                lora_active=lora_on,
+                                is_final_pass=is_final_pass,
+                                lora_scale_mult=layer_scale_mult,
+                                mirror_pass_idx=step_mirror,
+                                slot_skip_mask=step_slot_skip,
                             )
                             if done:
                                 return early
-                        if residual is not None and residual.is_cuda:
-                            kernels.wait_sinkhorn(residual.device)
-                        s_next = self.layers[loop.core_end - 1].mhc.post(
-                            hidden_states, residual, post_mix, res_mix
+                    if residual is not None and residual.is_cuda:
+                        kernels.wait_sinkhorn(residual.device)
+                    s_next = self.layers[loop.core_end - 1].mhc.post(
+                        hidden_states, residual, post_mix, res_mix
+                    )
+                    if p == 0:
+                        s_first = s_next
+                        s_pre_first = pre_mix
+                    else:
+                        ran_multi_pass = True
+                    s_prev = s_curr
+                    s_curr = s_next
+                    s_pre_curr = pre_mix
+                    hidden_states = residual = post_mix = res_mix = pre_mix = None
+                    if skip_prefill:
+                        break
+                    if p == 0 and adaptive_mode:
+                        existing_pad = (
+                            getattr(get_forward_context(), "is_padding", None)
+                            if is_forward_context_available()
+                            else None
                         )
-                        if p == 0:
-                            s_first = s_next
-                        s_prev = s_curr
-                        s_curr = s_next
-                        s_pre_curr = pre_mix
-                        hidden_states = residual = post_mix = res_mix = pre_mix = None
-                finally:
-                    for lid in range(loop.core_start, loop.core_end):
-                        set_layer_loop_state(
-                            self.layers[lid],
-                            pass_idx=0,
-                            lora_active=False,
-                            skip_late_admission=False,
+                        run_p1, pass1_skip = loop.compute_halt_mask(
+                            anchor_h, s_first, existing_is_padding=existing_pad
                         )
-                    self.layers[loop.core_end - 1]._dsv41_loop_next_prefetch = False
+                        if self._can_eager_skip_all_halted(loop) and not bool(
+                            run_p1.any().item()
+                        ):
+                            break
 
-                assert s_curr is not None and s_pre_curr is not None
+                assert s_curr is not None
                 coda_in = s_curr
-                if loop.depth >= 2 and loop.cfg.cd_omega != 0.0:
-                    ref = s_prev if loop.cfg.cd_ref == "prev" else s_first
-                    assert ref is not None
-                    coda_in = loop_cd(s_curr, ref, loop.cfg.cd_omega)
+                coda_pre = s_pre_curr
+                coda_token_mask: torch.Tensor | None = None
+                if ran_multi_pass:
+                    if adaptive_mode and run_p1 is not None:
+                        assert s_first is not None
+                        ref = s_prev if loop.cfg.cd_ref == "prev" else s_first
+                        assert ref is not None
+                        coda_in, coda_pre = loop.selective_merge_cd(
+                            s_curr,
+                            s_first,
+                            ref,
+                            s_pre_curr,
+                            s_pre_first,
+                            run_p1,
+                        )
+                        if not loop.bundle.control:
+                            coda_token_mask = run_p1
+                    elif loop.depth >= 2 and loop.cfg.cd_omega != 0.0:
+                        ref = s_prev if loop.cfg.cd_ref == "prev" else s_first
+                        assert ref is not None
+                        coda_in = loop.apply_cd(s_curr, ref)
 
                 hidden_states = coda_in
-                pre_mix = s_pre_curr
+                pre_mix = coda_pre
                 post_mix = res_mix = residual = None
                 if loop.core_end < self.end_layer:
-                    coda_lora_on = loop.depth > 1 or loop.bundle.control
-                    try:
-                        for lid in range(loop.core_end, self.end_layer):
-                            set_layer_loop_state(
-                                self.layers[lid],
-                                pass_idx=0,
-                                lora_active=coda_lora_on,
-                            )
-                        for idx in range(loop.core_end, self.end_layer):
-                            layer = self.layers[idx]
-                            done, early = _step_layer(idx, layer)
-                            if done:
-                                return early
-                    finally:
-                        for lid in range(loop.core_end, self.end_layer):
-                            set_layer_loop_state(
-                                self.layers[lid], pass_idx=0, lora_active=False
-                            )
+                    coda_lora_on = ran_multi_pass or loop.bundle.control
+                    for idx in range(loop.core_end, self.end_layer):
+                        layer = self.layers[idx]
+                        coda_scale_mult = (
+                            loop.tau_lora_mult(idx, loop.depth - 1)
+                            if coda_lora_on
+                            else 1.0
+                        )
+                        done, early = _step_layer(
+                            idx,
+                            layer,
+                            pass_idx=0,
+                            lora_active=coda_lora_on,
+                            is_final_pass=True,
+                            lora_scale_mult=coda_scale_mult,
+                            token_mask=coda_token_mask,
+                        )
+                        if done:
+                            return early
         self._pending_engram_stage = None
         self._pending_engram_prefetch = None
         l2_prefetch.join()

@@ -39,7 +39,11 @@ from vllm.distributed import (
 from vllm.v1.worker.workspace import current_preallocated_workspace
 
 from spark_ds41.model import l2_prefetch
-from spark_ds41.model.loop import grouped_wo_a_lora_delta, lora_delta
+from spark_ds41.model.loop import (
+    apply_lora_add,
+    apply_lora_mxfp8_add,
+    grouped_wo_a_lora_delta,
+)
 from . import prepare
 from .gemm import (
     SPLIT_FP8,
@@ -297,9 +301,11 @@ class TileLangWOProjection:
         groups: int,
         rank_width: int | None = None,
         has_lora: bool = False,
+        has_wo_a_lora: bool | None = None,
     ):
-        self.a = _GroupedBF16(wo_a, groups, has_lora=has_lora)
-        self.b = _Weight(wo_b, 1, has_lora=has_lora)
+        need_bf16_wo_a = has_lora if has_wo_a_lora is None else has_wo_a_lora
+        self.a = _GroupedBF16(wo_a, groups, has_lora=need_bf16_wo_a)
+        self.b = _Weight(wo_b, 1, has_lora=need_bf16_wo_a)
         if SPLIT_FP8.get(tuple(self.b.weight.shape)):
             raise ValueError("WO-B takes WO-A's MXFP8 output: no split-K path")
         self.hidden = wo_b.weight.shape[0]
@@ -443,10 +449,10 @@ class TileLangWOProjection:
             "wo_a", self.a
         ) + l2_prefetch.linear_segments("wo_b", self.b)
 
-    def can_project_sp(self, sp_rows) -> bool:
+    def can_project_sp(self, sp_rows, *, lora_active: bool = False) -> bool:
         """Whether SP local WO-B shards are bound for ``sp_rows``."""
         return (
-            not self._dsv41_lora_active
+            not (lora_active or self._dsv41_lora_active)
             and self.sp_shards is not None
             and len(self.sp_shards) == sp_rows.world_size
             and 0 <= sp_rows.rank < sp_rows.world_size
@@ -579,7 +585,15 @@ class TileLangWOProjection:
             return parts
         return collectives.rank_order_sum(list(parts.unbind(0)))
 
-    def __call__(self, o: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    def __call__(
+        self,
+        o: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        lora_active: bool | None = None,
+        lora_scale_mult: float = 1.0,
+        token_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Project WO-A's input ``o`` ([T, heads, head_dim] contiguous BF16, as the
         sparse MLA kernels store it) into ``out`` ([T, hidden] BF16)."""
         rows = o.shape[0]
@@ -592,8 +606,14 @@ class TileLangWOProjection:
             return out
         scratch = current_preallocated_workspace()
         partial_specs = self.a.partial_specs(rows)
-        lora = self._dsv41_lora if self._dsv41_lora_active else None
-        if lora is not None and (lora.wo_a is not None or lora.wo_b is not None):
+        active = self._dsv41_lora_active if lora_active is None else lora_active
+        lora = self._dsv41_lora if active else None
+        use_tl = getattr(lora, "use_tilelang", True) if lora is not None else True
+        if lora is not None and (
+            lora.wo_a is not None
+            or (lora.wo_b is not None and (not use_tl or self.a.columns % 32 != 0))
+        ):
+            eff_scale = lora.scale * float(lora_scale_mult)
             partials = (
                 _scratch(partial_specs, scratch)[0] if partial_specs else None
             )
@@ -608,19 +628,28 @@ class TileLangWOProjection:
                         o.view(rows, self.a.groups, -1),
                         lora.wo_a[0],
                         lora.wo_a[1],
-                        lora.scale,
+                        eff_scale,
                         z.dtype,
+                        token_mask=token_mask,
                     )
                 )
             z_cast = cast_mxfp8(z)
             _block32_gemm(self.b, z_cast.values, z_cast.scales, out, rows)
             if lora.wo_b is not None:
-                out[:rows].add_(
-                    lora_delta(z, lora.wo_b[0], lora.wo_b[1], lora.scale, out.dtype)
+                apply_lora_add(
+                    z,
+                    lora.wo_b[0],
+                    lora.wo_b[1],
+                    out[:rows],
+                    scale=eff_scale,
+                    use_tilelang=use_tl,
+                    token_mask=token_mask,
                 )
             return out
         # One borrow for everything live at once: WO-A's partials, then WO-B's MXFP8
-        # input in whole decode tiles.
+        # input in whole decode tiles. When wo_a is absent and wo_b is present, this
+        # keeps fused fp8w_bf16_gemm_cast / splitk_reduce_cast and reads (xq, sf)
+        # directly in lora_mxfp8_add!
         views = _scratch(
             (
                 *partial_specs,
@@ -632,6 +661,19 @@ class TileLangWOProjection:
         xq, sf = views[-2], views[-1]
         self.a(o.view(rows, -1), xq[:rows], sf[:rows], partials)
         _block32_gemm(self.b, xq, sf, out, rows)
+        if lora is not None and lora.wo_b is not None:
+            eff_scale = lora.scale * float(lora_scale_mult)
+            apply_lora_mxfp8_add(
+                xq,
+                sf,
+                lora.wo_b[0],
+                lora.wo_b[1],
+                out[:rows],
+                scale=eff_scale,
+                rows=rows,
+                use_tilelang=use_tl,
+                token_mask=token_mask,
+            )
         return out
 
 

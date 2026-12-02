@@ -163,9 +163,17 @@ def _make_norm(split, M):
 
 
 @tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
-def attention_front_kernel(eps: float, page_size: int, slot_dtype: str = "int64"):
+def attention_front_kernel(
+    eps: float,
+    page_size: int,
+    slot_dtype: str = "int64",
+    mirror: bool = False,
+):
     """q CTAs (two rows each) then kv CTAs (eight rows each); see the module
-    docstring. ``qa_kv`` is the fused projection's output, q columns first."""
+    docstring. ``qa_kv`` is the fused projection's output, q columns first.
+    With ``mirror=True``, also mirrors each token's quantized SWA record into
+    ``mirror_cache`` at ``mirror_slots`` in the same launch (for adaptive-halting
+    Pass-0 -> Pass-1 KV mirroring)."""
     from spark_ds41.tilelang.quant_common import (
         IMPORT_BF16X2_FP8_CVT,
         get_cast_output_config,
@@ -193,25 +201,32 @@ def attention_front_kernel(eps: float, page_size: int, slot_dtype: str = "int64"
     positions_max = T.dynamic("positions_max")
     pages, page_bytes, page_stride = T.dynamic("pages, page_bytes, page_stride")
     page_words, word_stride = T.dynamic("page_words, word_stride")
+    m_pages, m_page_bytes, m_page_stride = T.dynamic(
+        "m_pages, m_page_bytes, m_page_stride"
+    )
+    m_page_words, m_word_stride = T.dynamic("m_page_words, m_word_stride")
 
     q_norm, kv_norm = _make_norm(q, M), _make_norm(k, M)
     qb, qt, qw = q["block_m"], q["row_threads"], q["num_row_warps"]
     kb, kt = k["block_m"], k["row_threads"]
 
-    @T.prim_func
-    def attention_front(
-        qa_kv: T.StridedTensor((M, width), (qa_stride, 1), T.bfloat16),
-        q_weight: T.Tensor((Q_LATENT,), T.bfloat16),
-        kv_weight: T.Tensor((KV_LATENT,), T.bfloat16),
-        positions: T.Tensor((M,), T.int64),
-        cos_sin: T.Tensor((positions_max, ROPE_DIM), T.float32),
-        cache: T.StridedTensor((pages, page_bytes), (page_stride, 1), T.uint8),
-        words: T.StridedTensor((pages, page_words), (word_stride, 1), T.uint32),
-        slots: T.Tensor((M,), slot_dtype),
-        qn: T.Tensor((M, Q_LATENT), T.bfloat16),
-        q_values: T.Tensor((Mq, Q_LATENT), out_config.dtype),
-        q_scales: T.Tensor((Mq, sf_shape[1]), out_config.sf_dtype),
-        kv: T.Tensor((M, KV_LATENT), T.bfloat16),
+    @T.macro
+    def body(
+        qa_kv,
+        q_weight,
+        kv_weight,
+        positions,
+        cos_sin,
+        cache,
+        words,
+        slots,
+        qn,
+        q_values,
+        q_scales,
+        kv,
+        mirror_cache,
+        mirror_words,
+        mirror_slots,
     ):
         with T.Kernel(T.ceildiv(M, qb) + T.ceildiv(M, kb), threads=_THREADS) as bx:
             T.import_source(_CVT_HEADER + IMPORT_BF16X2_FP8_CVT)
@@ -255,6 +270,7 @@ def attention_front_kernel(eps: float, page_size: int, slot_dtype: str = "int64"
             cs = T.alloc_local((_VEC,), T.float32)
             values = T.alloc_local((_VEC,), T.float32)
             slot_local = T.alloc_local((1,), T.int64)
+            m_slot_local = T.alloc_local((1,), T.int64)
 
             if bx < T.ceildiv(M, qb):
                 row_offset = tid % qt
@@ -273,6 +289,8 @@ def attention_front_kernel(eps: float, page_size: int, slot_dtype: str = "int64"
                         k_w[vi, j] = kv_weight[token_offset + j]
                 if token_id < M:
                     slot_local[0] = T.cast(slots[token_id], T.int64)
+                    if mirror:
+                        m_slot_local[0] = T.cast(mirror_slots[token_id], T.int64)
                     if last * kt + lane >= rope_vec:
                         rope_lane = last * kt + lane - rope_vec
                         position = positions[token_id]
@@ -412,8 +430,14 @@ def attention_front_kernel(eps: float, page_size: int, slot_dtype: str = "int64"
                     if token_id < M:
                         slot = slot_local[0]
                         page = slot // page_size
-                        if (slot >= 0) & (page < pages):
-                            base = (slot % page_size) * record
+                        write_main = (slot >= 0) & (page < pages)
+                        write_mirror = (
+                            (m_slot_local[0] >= 0)
+                            & ((m_slot_local[0] // page_size) < m_pages)
+                            if mirror
+                            else T.bool(False)
+                        )
+                        if write_main | write_mirror:
                             bits = T.reinterpret(
                                 T.fmul(T.max(amax, 1e-4), T.float32(1.0 / _E4M3_MAX)),
                                 T.uint32,
@@ -429,8 +453,9 @@ def attention_front_kernel(eps: float, page_size: int, slot_dtype: str = "int64"
                                 T.cast(T.shift_left(254 - exponent, 23), T.uint32),
                                 T.float32,
                             )
+                            base = (slot % page_size) * record
                             for h in T.unroll(2):
-                                words[page, (base + col + 4 * h) // 4] = T.call_extern(
+                                packed = T.call_extern(
                                     "uint32",
                                     "dsv41_e4m3x4",
                                     T.fmul(values[4 * h], inverse),
@@ -438,21 +463,131 @@ def attention_front_kernel(eps: float, page_size: int, slot_dtype: str = "int64"
                                     T.fmul(values[4 * h + 2], inverse),
                                     T.fmul(values[4 * h + 3], inverse),
                                 )
+                                if write_main:
+                                    words[page, (base + col + 4 * h) // 4] = packed
+                                if mirror:
+                                    if write_mirror:
+                                        m_slot = m_slot_local[0]
+                                        m_page = m_slot // page_size
+                                        m_base = (m_slot % page_size) * record
+                                        mirror_words[
+                                            m_page, (m_base + col + 4 * h) // 4
+                                        ] = packed
                             if lane % group_lanes == 0:
-                                cache[page, base + KV_LATENT + col // 32] = T.cast(
-                                    exponent, T.uint8
-                                )
+                                exp_u8 = T.cast(exponent, T.uint8)
+                                if write_main:
+                                    cache[page, base + KV_LATENT + col // 32] = exp_u8
+                                if mirror:
+                                    if write_mirror:
+                                        m_slot = m_slot_local[0]
+                                        m_page = m_slot // page_size
+                                        m_base = (m_slot % page_size) * record
+                                        mirror_cache[
+                                            m_page, m_base + KV_LATENT + col // 32
+                                        ] = exp_u8
+
+    if mirror:
+
+        @T.prim_func
+        def attention_front(
+            qa_kv: T.StridedTensor((M, width), (qa_stride, 1), T.bfloat16),
+            q_weight: T.Tensor((Q_LATENT,), T.bfloat16),
+            kv_weight: T.Tensor((KV_LATENT,), T.bfloat16),
+            positions: T.Tensor((M,), T.int64),
+            cos_sin: T.Tensor((positions_max, ROPE_DIM), T.float32),
+            cache: T.StridedTensor((pages, page_bytes), (page_stride, 1), T.uint8),
+            words: T.StridedTensor((pages, page_words), (word_stride, 1), T.uint32),
+            slots: T.Tensor((M,), slot_dtype),
+            qn: T.Tensor((M, Q_LATENT), T.bfloat16),
+            q_values: T.Tensor((Mq, Q_LATENT), out_config.dtype),
+            q_scales: T.Tensor((Mq, sf_shape[1]), out_config.sf_dtype),
+            kv: T.Tensor((M, KV_LATENT), T.bfloat16),
+            mirror_cache: T.StridedTensor(
+                (m_pages, m_page_bytes), (m_page_stride, 1), T.uint8
+            ),
+            mirror_words: T.StridedTensor(
+                (m_pages, m_page_words), (m_word_stride, 1), T.uint32
+            ),
+            mirror_slots: T.Tensor((M,), slot_dtype),
+        ):
+            body(
+                qa_kv,
+                q_weight,
+                kv_weight,
+                positions,
+                cos_sin,
+                cache,
+                words,
+                slots,
+                qn,
+                q_values,
+                q_scales,
+                kv,
+                mirror_cache,
+                mirror_words,
+                mirror_slots,
+            )
+
+        return attention_front
+
+    @T.prim_func
+    def attention_front(
+        qa_kv: T.StridedTensor((M, width), (qa_stride, 1), T.bfloat16),
+        q_weight: T.Tensor((Q_LATENT,), T.bfloat16),
+        kv_weight: T.Tensor((KV_LATENT,), T.bfloat16),
+        positions: T.Tensor((M,), T.int64),
+        cos_sin: T.Tensor((positions_max, ROPE_DIM), T.float32),
+        cache: T.StridedTensor((pages, page_bytes), (page_stride, 1), T.uint8),
+        words: T.StridedTensor((pages, page_words), (word_stride, 1), T.uint32),
+        slots: T.Tensor((M,), slot_dtype),
+        qn: T.Tensor((M, Q_LATENT), T.bfloat16),
+        q_values: T.Tensor((Mq, Q_LATENT), out_config.dtype),
+        q_scales: T.Tensor((Mq, sf_shape[1]), out_config.sf_dtype),
+        kv: T.Tensor((M, KV_LATENT), T.bfloat16),
+    ):
+        body(
+            qa_kv,
+            q_weight,
+            kv_weight,
+            positions,
+            cos_sin,
+            cache,
+            words,
+            slots,
+            qn,
+            q_values,
+            q_scales,
+            kv,
+            None,
+            None,
+            None,
+        )
 
     return attention_front
 
 
-def front_call(eps: float, page_size: int, slot_dtype: torch.dtype):
+def front_call(
+    eps: float,
+    page_size: int,
+    slot_dtype: torch.dtype,
+    *,
+    mirror: bool = False,
+):
     """The kernel ``attention_front`` launches, as a ``prepare.call``."""
+    slot_str = str(slot_dtype).removeprefix("torch.")
+    if mirror:
+        return prepare.call(
+            attention_front_kernel,
+            eps,
+            page_size,
+            slot_str,
+            mirror=True,
+        )
     return prepare.call(
         attention_front_kernel,
         eps,
         page_size,
-        str(slot_dtype).removeprefix("torch."),
+        slot_str,
     )
 
 
@@ -470,15 +605,51 @@ def attention_front(
     q_values: torch.Tensor,
     q_scales: torch.Tensor,
     kv: torch.Tensor,
+    *,
+    mirror_kv_cache: torch.Tensor | None = None,
+    mirror_slot_mapping: torch.Tensor | None = None,
 ) -> None:
     """The front of ``qa_kv``'s rows ([T, 1792] BF16): ``qn`` and its MXFP8 cast
     (``q_values`` and ``q_scales`` bytes, whole decode tiles), the rotated ``kv`` and
-    its SWA records in ``cache`` at ``slot_mapping``."""
+    its SWA records in ``cache`` at ``slot_mapping``.
+
+    When ``mirror_kv_cache`` is supplied, mirrors the quantized SWA records into
+    ``mirror_kv_cache`` at ``mirror_slot_mapping`` (defaults to ``slot_mapping``)
+    in the same launch.
+    """
     if qa_kv.shape[0] == 0:
         return
     pages = cache.view(torch.uint8)
     if pages.dim() > 2:  # [pages, records, record bytes]
         pages = pages.flatten(1)
+    if mirror_kv_cache is not None:
+        mirror_pages = mirror_kv_cache.view(torch.uint8)
+        if mirror_pages.dim() > 2:
+            mirror_pages = mirror_pages.flatten(1)
+        m_slots = (
+            slot_mapping if mirror_slot_mapping is None else mirror_slot_mapping
+        )
+        function, args, kwargs = front_call(
+            eps, page_size, slot_mapping.dtype, mirror=True
+        )
+        function(*args, **kwargs)(
+            qa_kv,
+            q_weight,
+            kv_weight,
+            positions,
+            cos_sin_cache,
+            pages,
+            pages.view(torch.uint32),
+            slot_mapping,
+            qn,
+            q_values,
+            q_scales.view(torch.uint8),
+            kv,
+            mirror_pages,
+            mirror_pages.view(torch.uint32),
+            m_slots,
+        )
+        return
     function, args, kwargs = front_call(eps, page_size, slot_mapping.dtype)
     function(*args, **kwargs)(
         qa_kv,
