@@ -864,10 +864,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.engram_layout = EngramLayout.from_config(config)
         self.loop = loop_state()
 
-        def _make_decoder_layer(layer_prefix: str) -> DeepseekV4DecoderLayer:
+        def _make_decoder_layer(prefix: str) -> DeepseekV4DecoderLayer:
             loop_kwargs: dict[str, typing.Any] = {}
             if self.loop is not None:
-                lid = extract_layer_index(layer_prefix)
+                lid = extract_layer_index(prefix)
                 loop_kwargs["num_loop_passes"] = self.loop.num_passes_for_layer(lid)
                 loop_kwargs["has_wo_lora"] = self.loop.has_wo_lora(lid)
                 loop_kwargs["has_wo_a_lora"] = self.loop.has_wo_a_lora(lid) or (
@@ -879,7 +879,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 loop_kwargs["use_tilelang_loop"] = self.loop.use_tilelang
             return DeepseekV4DecoderLayer(
                 vllm_config,
-                prefix=layer_prefix,
+                prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
                 aux_stream_list=aux_stream_list,
                 engram_layout=self.engram_layout,

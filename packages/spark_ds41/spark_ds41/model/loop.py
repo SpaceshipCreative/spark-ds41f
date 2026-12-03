@@ -73,7 +73,7 @@ def _tp_info() -> tuple[int, int]:
             get_tensor_model_parallel_rank(),
             get_tensor_model_parallel_world_size(),
         )
-    except ImportError:  # pragma: no cover - host-side unit tests without vllm
+    except (ImportError, AssertionError):  # pragma: no cover - host-side or uninitialized TP unit tests
         return 0, 1
 
 
