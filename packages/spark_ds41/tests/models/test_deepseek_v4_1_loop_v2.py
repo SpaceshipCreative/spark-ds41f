@@ -2664,6 +2664,8 @@ def test_tilelang_calls_bora_argument_order(monkeypatch, tmp_path: Path):
         ("blocks.2.attn.linears.wo_b", wo_dim, hidden),
         ("blocks.2.ffn.shared_experts.w2", shexp_inter, hidden),
     ):
+        tensors.pop(f"{prefix}.lora_a", None)
+        tensors.pop(f"{prefix}.lora_b", None)
         tensors[f"{prefix}.lora_a"] = torch.randn((k_dim, r), generator=g, dtype=torch.float32) * 0.05
         tensors[f"{prefix}.p1.lora_b"] = torch.randn((r, n_dim), generator=g, dtype=torch.float32) * 0.05
         tensors[f"{prefix}.p1.bora_sigma"] = torch.randn((b_blocks, b_blocks, r), generator=g, dtype=torch.float32) * 0.1
@@ -2740,3 +2742,32 @@ def test_tilelang_calls_bora_argument_order(monkeypatch, tmp_path: Path):
     # w2 (row-parallel TP=4, BF16 + MXFP8): local_k=64, n=512, b_in=1, b_out=4 -> (1, 64, 4, 128, 28)
     assert (1, 64, 4, 128, 28, torch.bfloat16, False) in recorded_bf16
     assert (1, 64, 4, 128, 28, torch.bfloat16, False) in recorded_mxfp8
+
+
+def test_router_lora_gate_declares_splitk_reduce():
+    """Regression: TileLangGateRouter with router_lora needs gate.tilelang_reduce for decode rows."""
+    from spark_ds41.tilelang import linear as tl_linear
+
+    fake_router_no_lora = SimpleNamespace(
+        max_rows=512, _dsv41_router_lora=None, _gates_every_row=lambda: True
+    )
+    gate_no_lora = SimpleNamespace(
+        weight=torch.empty((384, 5120), dtype=torch.bfloat16),
+        out_dtype=torch.float32,
+        tilelang_router=fake_router_no_lora,
+    )
+    k_no_lora = tl_linear._bf16_kernels(gate_no_lora)
+    assert "partials" in k_no_lora
+    assert "reduce" not in k_no_lora
+
+    fake_router_with_lora = SimpleNamespace(
+        max_rows=512, _dsv41_router_lora=object(), _gates_every_row=lambda: True
+    )
+    gate_with_lora = SimpleNamespace(
+        weight=torch.empty((384, 5120), dtype=torch.bfloat16),
+        out_dtype=torch.float32,
+        tilelang_router=fake_router_with_lora,
+    )
+    k_with_lora = tl_linear._bf16_kernels(gate_with_lora)
+    assert "partials" in k_with_lora
+    assert "reduce" in k_with_lora

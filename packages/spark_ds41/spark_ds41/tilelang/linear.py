@@ -1006,6 +1006,9 @@ def _bf16_kernels(layer: nn.Module) -> dict:
     shards = bf16_shards(n, k)
     router = getattr(layer, "tilelang_router", None)
     bounded_router = router is not None and router.max_rows is not None
+    has_router_lora = getattr(layer, "_dsv41_router_lora", None) is not None or (
+        router is not None and getattr(router, "_dsv41_router_lora", None) is not None
+    )
     kernels = {}
     if shards == 1 or not bounded_router or router._gates_every_row():
         kernels["gemm"] = prepare.call(
@@ -1018,7 +1021,7 @@ def _bf16_kernels(layer: nn.Module) -> dict:
             for i, block_M in enumerate(PARTIAL_ROW_TILES)
             if i == 0 or max_rows is None or max_rows > PARTIAL_ROW_TILES[i - 1]
         }
-        if not bounded_router:
+        if not bounded_router or has_router_lora:
             kernels["reduce"] = prepare.call(
                 splitk_reduce, n, shards, out_dtype=out_dtype
             )
