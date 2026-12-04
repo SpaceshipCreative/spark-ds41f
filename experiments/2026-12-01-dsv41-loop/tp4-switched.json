@@ -6,7 +6,7 @@
   },
   "set": {
     "container": {
-      "image": "spark-ds41f:candidate-78-loop",
+      "image": "spark-ds41f:candidate-78-loop-v2",
       "mounts": [
         [
           "{checkout}/cache",
@@ -25,7 +25,7 @@
         "local.spark-ds41f.tilelang.tree": "272ad5cae8234df9ceaacb93f93c8fb575510c34",
         "local.spark-ds41f.tile_kernels.tree": "cb2fa41c8af290204c81c547ed678ebf957cca53",
         "local.spark-ds41f.sparknet.tree": "6c987d1070bf65b9a7c823ceef8d370c46a22612",
-        "local.spark-ds41f.spark_ds41.tree": "865076fb06e1e3c9e240334dd5ed766f481a8d9aab0d9f8474045f376944b8a2"
+        "local.spark-ds41f.spark_ds41.tree": "bec929638859ff8b105d36d17d25757be14ac19585382da91253eb03b050da43"
       }
     },
     "upstreams_config": "experiments/2026-12-01-dsv41-loop/upstreams.lock.json",
