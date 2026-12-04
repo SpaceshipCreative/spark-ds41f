@@ -6,7 +6,7 @@
   },
   "set": {
     "container": {
-      "image": "spark-ds41f:candidate-78-loop-v2",
+      "image": "spark-ds41f:candidate-78-loop-v3",
       "mounts": [
         [
           "{checkout}/cache",
