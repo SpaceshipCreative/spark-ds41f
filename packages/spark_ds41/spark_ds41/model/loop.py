@@ -3955,29 +3955,33 @@ class LoopState:
                 if spec is not None and not spec.is_aligned:
                     return
                 b_out, b_in = int(sigma.shape[0]), int(sigma.shape[1])
+                if k % b_in != 0 or n % b_out != 0:
+                    return
+                in_blk = k // b_in
+                out_blk = n // b_out
                 if allow_bf16:
                     add(
-                        ("bora", k, n, r, b_out, b_in, wd, out_dtype, has_mask),
+                        ("bora", b_in, in_blk, b_out, out_blk, r, wd, out_dtype, has_mask),
                         tl_loop.bora_add_calls(
-                            k,
-                            n,
-                            r,
-                            b_out,
                             b_in,
+                            in_blk,
+                            b_out,
+                            out_blk,
+                            r,
                             w_dtype=wd,
                             out_dtype=out_dtype,
                             has_mask=has_mask,
                         ),
                     )
-                if allow_mxfp8 and (k // b_in) % 32 == 0:
+                if allow_mxfp8 and in_blk % 32 == 0:
                     add(
-                        ("bora_mxfp8", k, n, r, b_out, b_in, wd, out_dtype, has_mask),
+                        ("bora_mxfp8", b_in, in_blk, b_out, out_blk, r, wd, out_dtype, has_mask),
                         tl_loop.bora_mxfp8_add_calls(
-                            k,
-                            n,
-                            r,
-                            b_out,
                             b_in,
+                            in_blk,
+                            b_out,
+                            out_blk,
+                            r,
                             w_dtype=wd,
                             out_dtype=out_dtype,
                             has_mask=has_mask,
@@ -4064,7 +4068,7 @@ class LoopState:
                     )
                 _add_site_calls(sh, "wq_b", out_dtype=torch.bfloat16, has_mask=has_mask)
                 if sh.wo_b is not None:
-                    wo_mxfp8 = sh.wo_a is None
+                    wo_mxfp8 = sh.wo_a is None and int(sh.wo_b[0].shape[0]) % 32 == 0
                     _add_site_calls(
                         sh,
                         "wo_b",

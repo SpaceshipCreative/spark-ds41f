@@ -30,7 +30,7 @@
       "kind": "local",
       "path": "packages/spark_ds41",
       "version": "0.1.0",
-      "expected_tree": "bec929638859ff8b105d36d17d25757be14ac19585382da91253eb03b050da43",
+      "expected_tree": "063e1cf63761528848b0ee50623c665633b485bac7d626bcfeddfb71dbf0b06f",
       "role": "standalone Spark DS4.1 runtime wheel (TileLang kernels, DSpark, direct io_uring loader, O13 pool, display carve-out, GLP, scheduler, sampling, recurrent-depth stem loop & LoopCD-Hidden)",
       "upstream": "https://github.com/christopherowen/spark-ds41f.git"
     },

@@ -2634,3 +2634,109 @@ def test_r5a_v1_leaves_r6_v2_fields_absent_and_zero_overhead(tmp_path: Path):
         assert ll.loop_mlp is None
         assert ll.q_temp_by_pass is None
         assert ll.layerscale_by_pass is None
+
+
+def test_tilelang_calls_bora_argument_order(monkeypatch, tmp_path: Path):
+    """Regression: LoopState.tilelang_calls passes (b_in, in_blk, b_out, out_blk, r) to BoRA helpers."""
+    from spark_ds41.tilelang import loop as tl_loop
+
+    hidden, q_dim, kv_dim, wo_dim, shexp_inter, r, b_blocks = 512, 128, 64, 512, 256, 28, 4
+    n_groups, heads_per_group, head_dim = 4, 2, 16  # 4 * 2 * 16 = 128
+    g = torch.Generator().manual_seed(7601)
+
+    bundle_dir = _write_synthetic_v2_bundle(
+        tmp_path / "bora_prepare_order",
+        fmt="sushi-dsv41-loop-v2",
+        hidden=hidden,
+        hc_mult=4,
+        core=(2, 3),
+        coda=(3, 4),
+        passes=2,
+    )
+    from safetensors.torch import load_file as load_st
+
+    core_st = bundle_dir / "core" / "adapter.safetensors"
+    tensors = dict(load_st(str(core_st)))
+    for prefix, k_dim, n_dim in (
+        ("blocks.2.attn.linears.wq_a", hidden, q_dim),
+        ("blocks.2.attn.linears.wkv", hidden, kv_dim),
+        ("blocks.2.attn.linears.wq_b", q_dim, n_groups * heads_per_group * head_dim),
+        ("blocks.2.attn.linears.wo_b", wo_dim, hidden),
+        ("blocks.2.ffn.shared_experts.w2", shexp_inter, hidden),
+    ):
+        tensors[f"{prefix}.lora_a"] = torch.randn((k_dim, r), generator=g, dtype=torch.float32) * 0.05
+        tensors[f"{prefix}.p1.lora_b"] = torch.randn((r, n_dim), generator=g, dtype=torch.float32) * 0.05
+        tensors[f"{prefix}.p1.bora_sigma"] = torch.randn((b_blocks, b_blocks, r), generator=g, dtype=torch.float32) * 0.1
+    save_safetensors(tensors, str(core_st))
+    meta_path = bundle_dir / "loop.json"
+    meta = json.loads(meta_path.read_text())
+    meta["adapters"]["core"]["adapter_sha256"] = hashlib.sha256(core_st.read_bytes()).hexdigest()
+    meta_path.write_text(json.dumps(meta))
+
+    bundle = load_loop_bundle(bundle_dir)
+    cfg = LoopRuntimeConfig(
+        loop_dir=str(bundle_dir),
+        depth=2,
+        zero=False,
+        cd_omega=0.0,
+        cd_ref="prev",
+        anchor_only=False,
+        use_tilelang=True,
+    )
+    state = LoopState(cfg, bundle)
+    tp_size = 4
+    sh = ShardedLayerLoRA(
+        bundle.core_lora[2],
+        scale=2.0,
+        tp_rank=0,
+        tp_size=tp_size,
+        local_groups=1,
+        padded_local_groups=1,
+        heads_per_group=heads_per_group,
+        head_dim=head_dim,
+        o_lora_rank=wo_dim // n_groups,
+        shexp_local_inter=shexp_inter // tp_size,
+        device=torch.device("cpu"),
+    )
+    fake_model = SimpleNamespace(
+        start_layer=0,
+        end_layer=4,
+        layers=[
+            SimpleNamespace(attn=SimpleNamespace(_dsv41_lora=sh if lid == 2 else None))
+            for lid in range(4)
+        ],
+    )
+
+    recorded_bf16: list[tuple] = []
+    recorded_mxfp8: list[tuple] = []
+
+    def _rec_bf16(b_in, in_blk, b_out, out_blk, rank, **kwargs):
+        recorded_bf16.append((b_in, in_blk, b_out, out_blk, rank, kwargs["out_dtype"], kwargs["has_mask"]))
+        return [("bora_bf16", b_in, in_blk, b_out, out_blk, rank)]
+
+    def _rec_mxfp8(b_in, in_blk, b_out, out_blk, rank, **kwargs):
+        recorded_mxfp8.append((b_in, in_blk, b_out, out_blk, rank, kwargs["out_dtype"], kwargs["has_mask"]))
+        return [("bora_mxfp8", b_in, in_blk, b_out, out_blk, rank)]
+
+    monkeypatch.setattr(tl_loop, "is_tilelang_available", lambda: True)
+    monkeypatch.setattr(tl_loop, "entry_calls", lambda *a, **kw: [])
+    monkeypatch.setattr(tl_loop, "lora_add_calls", lambda *a, **kw: [])
+    monkeypatch.setattr(tl_loop, "lora_mxfp8_add_calls", lambda *a, **kw: [])
+    monkeypatch.setattr(tl_loop, "bora_add_calls", _rec_bf16)
+    monkeypatch.setattr(tl_loop, "bora_mxfp8_add_calls", _rec_mxfp8)
+
+    state.tilelang_calls(fake_model)
+
+    # wq_a (replicated): k=512, n=128, b_in=4, b_out=4 -> (4, 128, 4, 32, 28)
+    assert (4, 128, 4, 32, 28, torch.bfloat16, False) in recorded_bf16
+    assert (4, 128, 4, 32, 28, torch.bfloat16, False) in recorded_mxfp8
+    # wkv (replicated): k=512, n=64, b_in=4, b_out=4 -> (4, 128, 4, 16, 28)
+    assert (4, 128, 4, 16, 28, torch.bfloat16, False) in recorded_bf16
+    assert (4, 128, 4, 16, 28, torch.bfloat16, False) in recorded_mxfp8
+    # wq_b (column-parallel TP=4): k=128, local_n=32, b_in=4, b_out=1 -> (4, 32, 1, 32, 28)
+    assert (4, 32, 1, 32, 28, torch.bfloat16, False) in recorded_bf16
+    # wo_b (row-parallel TP=4, MXFP8): local_k=128, n=512, b_in=1, b_out=4 -> (1, 128, 4, 128, 28)
+    assert (1, 128, 4, 128, 28, torch.bfloat16, False) in recorded_mxfp8
+    # w2 (row-parallel TP=4, BF16 + MXFP8): local_k=64, n=512, b_in=1, b_out=4 -> (1, 64, 4, 128, 28)
+    assert (1, 64, 4, 128, 28, torch.bfloat16, False) in recorded_bf16
+    assert (1, 64, 4, 128, 28, torch.bfloat16, False) in recorded_mxfp8
